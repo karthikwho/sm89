@@ -39,6 +39,7 @@
 #include <vector>
 
 #include "sm89/dequant.hpp"
+#include "sm89/gpu.hpp"
 #include "sm89/kernels.hpp"
 
 namespace sm89 {
@@ -283,6 +284,7 @@ struct ModelImpl {
     std::vector<LayerW> layers;
     MtpW mtp;
     AttnRuntime mtp_attn;  // draft block KV/indexer state (Phase 4 MTP)
+    bool mtp_pinned = false;  // blk.40 expert slices pinned in VRAM (once)
     TensorRef token_embd, ple_table, output, out_hc_down, out_hc_up;
     const float* out_hc_norm = nullptr;
 
@@ -407,20 +409,22 @@ void hc_read_batch(ModelImpl& st, const float* R, const float* w_norm, const Ten
         std::memcpy(loin.data() + (size_t) b * hc_lr, lo_b, (size_t) hc_lr * sizeof(float));
     }
     kernels::matvec_batch(up.data, up.type, up.rows(), up.cols(), loin.data(), B, upbuf.data());
-    for (int64_t b = 0; b < B; ++b) {
-        float* mixed_b = mixed + (size_t) b * n_embd;
-        const float* xn_b = xn.data() + (size_t) b * hc_dim;
-        const float* up_b = upbuf.data() + (size_t) b * hc_dim;
-        for (int64_t i = 0; i < n_embd; ++i) {
-            float s = 0.0f;
-            for (int64_t c = 0; c < hc; ++c) s += xn_b[(size_t) c * n_embd + i] * sigmoidf(up_b[(size_t) c * n_embd + i]);
-            mixed_b[i] = s * inv_hc;
+    kernels::parallel_for_chunks(B, B * n_embd, [&](int64_t b0, int64_t b1) {
+        for (int64_t b = b0; b < b1; ++b) {
+            float* mixed_b = mixed + (size_t) b * n_embd;
+            const float* xn_b = xn.data() + (size_t) b * hc_dim;
+            const float* up_b = upbuf.data() + (size_t) b * hc_dim;
+            for (int64_t i = 0; i < n_embd; ++i) {
+                float s = 0.0f;
+                for (int64_t c = 0; c < hc; ++c) s += xn_b[(size_t) c * n_embd + i] * sigmoidf(up_b[(size_t) c * n_embd + i]);
+                mixed_b[i] = s * inv_hc;
+            }
+            if (inject_out) {
+                const float* lo_b = lo.data() + (size_t) b * n_lo;
+                for (int64_t c = 0; c < hc; ++c) inject_out[(size_t) b * hc + c] = lo_b[(size_t) hc_lr + c];
+            }
         }
-        if (inject_out) {
-            const float* lo_b = lo.data() + (size_t) b * n_lo;
-            for (int64_t c = 0; c < hc; ++c) inject_out[(size_t) b * hc + c] = lo_b[(size_t) hc_lr + c];
-        }
-    }
+    });
 }
 
 // Rotate the first `rope_dim` columns of each head row in place (NEOX pairs),
@@ -1706,9 +1710,11 @@ std::vector<uint32_t> step_batch(ModelImpl& st, const ModelConfig& cfg, const ui
             mvb(w.attn_output, attn_gated_all.data(), block_out.data());
         }
 
-        for (int64_t b = 0; b < B; ++b)
-            hc_combine(R.data() + (size_t) b * HCD, block_out.data() + (size_t) b * N,
-                       inject.data() + (size_t) b * HC, N, HC);
+        kernels::parallel_for_chunks(B, (int64_t) (B * N), [&](int64_t b0, int64_t b1) {
+            for (int64_t b = b0; b < b1; ++b)
+                hc_combine(R.data() + (size_t) b * HCD, block_out.data() + (size_t) b * N,
+                           inject.data() + (size_t) b * HC, N, HC);
+        });
 
         hc_read_batch(st, R.data(), w.hc_ffn_norm, w.hc_ffn_down_inject, w.hc_ffn_up, N, HCD, LR,
                       true, B, mixed.data(), inject.data());
@@ -1719,9 +1725,10 @@ std::vector<uint32_t> step_batch(ModelImpl& st, const ModelConfig& cfg, const ui
             mvb(w.ffn_gate_inp, mixed.data(), logits256_all.data());
             const int64_t rows_per = w.ffn_gate_exps.rows();
             const int64_t ffn = cfg.expert_ffn;
-            std::vector<float> probs((size_t) cfg.expert_count);
-            std::vector<char> taken((size_t) cfg.expert_count);
-            for (int64_t b = 0; b < B; ++b) {
+            kernels::parallel_for_chunks(B, B * cfg.expert_count, [&](int64_t rb0, int64_t rb1) {
+                std::vector<float> probs((size_t) cfg.expert_count);
+                std::vector<char> taken((size_t) cfg.expert_count);
+                for (int64_t b = rb0; b < rb1; ++b) {
                 const int64_t pos = pos0 + b;
                 float* lg = logits256_all.data() + (size_t) b * cfg.expert_count;
                 float mx = lg[0];
@@ -1775,7 +1782,8 @@ std::vector<uint32_t> step_batch(ModelImpl& st, const ModelConfig& cfg, const ui
                                      drop_b[i] ? 0.0f : (float) ((double) wts_b[i] / wsc));
                     std::fprintf(dfp, "\n");
                 }
-            }
+                }
+            });
             const uint64_t gstride = (uint64_t) rows_per * (uint64_t) row_bytes(w.ffn_gate_exps.type, N);
             const uint64_t ustride = (uint64_t) rows_per * (uint64_t) row_bytes(w.ffn_up_exps.type, N);
             const uint64_t dstride =
@@ -1846,9 +1854,11 @@ std::vector<uint32_t> step_batch(ModelImpl& st, const ModelConfig& cfg, const ui
             }
         }
 
-        for (int64_t b = 0; b < B; ++b)
-            hc_combine(R.data() + (size_t) b * HCD, block_out.data() + (size_t) b * N,
-                       inject.data() + (size_t) b * HC, N, HC);
+        kernels::parallel_for_chunks(B, (int64_t) (B * N), [&](int64_t b0, int64_t b1) {
+            for (int64_t b = b0; b < b1; ++b)
+                hc_combine(R.data() + (size_t) b * HCD, block_out.data() + (size_t) b * N,
+                           inject.data() + (size_t) b * HC, N, HC);
+        });
     }
 
     if (R_all_out) *R_all_out = R;  // final residual per position (MTP anchor)
@@ -2151,6 +2161,18 @@ double mtp_draft_acc_bin(float p) {
 int64_t mtp_draft_chain(ModelImpl& st, const ModelConfig& cfg, const float* R_anchor,
                         uint32_t anchor_next_tok, int64_t cell0, int64_t max_drafts, double th,
                         uint32_t* drafts) {
+    if (!st.mtp_pinned) {
+        st.mtp_pinned = true;  // one-shot per process; failures fall back to CPU experts
+        const LayerW& w = st.mtp.blk;
+        auto pin_all = [&](const TensorRef& t, int64_t rows_per_exp, int64_t cols) {
+            const uint64_t stride = (uint64_t) rows_per_exp * (uint64_t) row_bytes(t.type, cols);
+            for (int64_t e = 0; e < cfg.expert_count; ++e)
+                sm89_gpu_pin_range(t.data + (size_t) e * (size_t) stride, stride, t.type);
+        };
+        pin_all(w.ffn_gate_exps, w.ffn_gate_exps.rows(), cfg.hidden);
+        pin_all(w.ffn_up_exps, w.ffn_up_exps.rows(), cfg.hidden);
+        pin_all(w.ffn_down_exps, w.ffn_down_exps.rows(), cfg.expert_ffn);
+    }
     const int64_t HCD = cfg.hc_count * cfg.hidden;
     std::vector<float> Rcur(R_anchor, R_anchor + HCD), Rnext((size_t) HCD);
     double cum = 1.0;

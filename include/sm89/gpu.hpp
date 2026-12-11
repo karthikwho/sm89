@@ -37,6 +37,10 @@ bool sm89_gpu_experts_matvec_flat(uint32_t type, const uint8_t* base,
                                   int64_t cols, const float* x, int64_t x_group_stride,
                                   float* y, bool upload_misses);
 
+// Pin a weight range in VRAM permanently (never evicted; dense-cache path).
+// Used for the blk.40 MTP expert slices so draft steps never touch CPU.
+bool sm89_gpu_pin_range(const uint8_t* host, uint64_t bytes, uint32_t type);
+
 // Upload one expert slice into the LRU cache (promotion after CPU compute).
 // Returns false if it does not fit / GPU unavailable.
 bool sm89_gpu_promote_expert(uint32_t type, const uint8_t* slice, uint64_t bytes);

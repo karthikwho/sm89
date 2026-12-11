@@ -640,6 +640,13 @@ bool peek_resident(const void* host, size_t bytes, uint32_t type) {
            it->second.fp == content_fingerprint((const uint8_t*)host, bytes);
 }
 
+bool sm89_gpu_pin_range(const uint8_t* host, uint64_t bytes, uint32_t type) {
+    GpuState& st = state();
+    if (!st.ok) return false;
+    void* dev = nullptr;
+    return upload(host, (size_t)bytes, type, false, &dev);
+}
+
 bool sm89_gpu_promote_expert(uint32_t type, const uint8_t* slice, uint64_t bytes) {
     GpuState& st = state();
     if (!st.ok) return false;

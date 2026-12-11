@@ -555,6 +555,44 @@ def routing_diff(args):
     return 0 if agree == tot and tot > 0 else 1
 
 
+def stream_eq(args):
+    payload = {"model": "sm89-qwen4",
+               "messages": [{"role": "user", "content":
+                             "What is the capital of France? Answer in one short sentence."}],
+               "temperature": 0, "max_tokens": 64, "enable_thinking": False}
+    non = post_json(args.sm89_url + "/v1/chat/completions", payload)
+    text_non = extract_text(non)
+    req = urllib.request.Request(
+        args.sm89_url + "/v1/chat/completions",
+        data=json.dumps(dict(payload, stream=True)).encode(),
+        headers={"Content-Type": "application/json"})
+    text_stream = ""
+    with urllib.request.urlopen(req, timeout=600) as r:
+        for raw in r:
+            line = raw.decode("utf-8", "replace").strip()
+            if not line.startswith("data:"):
+                continue
+            data = line[5:].strip()
+            if data == "[DONE]":
+                break
+            try:
+                chunk = json.loads(data)
+                d = chunk["choices"][0].get("delta") or {}
+                text_stream += (d.get("reasoning_content") or "") + (d.get("content") or "")
+            except Exception:
+                pass
+    ok = text_non == text_stream
+    print(f"[{'PASS' if ok else 'FAIL'}] stream-eq sm89 self-consistency")
+    print(f"  nonstream={text_non!r}\n  stream   ={text_stream!r}")
+    golden_path = os.path.join(GOLDEN, "tierb_basalt.json")
+    if os.path.exists(golden_path):
+        with open(golden_path) as f:
+            gold = json.load(f).get("france-off", {}).get("text", "")
+        print(f"  vs basalt golden: {'MATCH' if text_non == gold else 'DIFF'} (golden={gold!r})")
+        ok = ok and text_non == gold
+    return 0 if ok else 1
+
+
 # ---------------- Speed ----------------
 
 def speed(args):
@@ -616,6 +654,8 @@ def main():
     pr = sub.add_parser("routing-diff")
     pr.add_argument("--basalt-dump", required=True)
     pr.add_argument("--sm89-dump", required=True)
+    ps = sub.add_parser("stream-eq")
+    ps.add_argument("--sm89-url", default="http://127.0.0.1:8092")
     p = sub.add_parser("speed")
     p.add_argument("--basalt-url", default="http://127.0.0.1:8090")
     p.add_argument("--sm89-bin", default=os.path.join(REPO, "build/test_model"))
@@ -626,6 +666,7 @@ def main():
           "tier-b": tier_b,
           "tier-b-capture-basalt": tier_b_capture_basalt,
           "routing-diff": routing_diff,
+          "stream-eq": stream_eq,
           "speed": speed}[args.cmd]
     sys.exit(fn(args))
 

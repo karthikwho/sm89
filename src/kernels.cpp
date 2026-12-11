@@ -38,6 +38,7 @@ bool sm89_gpu_experts_matvec_flat(uint32_t, const uint8_t*, uint64_t, const int3
     return false;
 }
 bool sm89_gpu_promote_expert(uint32_t, const uint8_t*, uint64_t) { return false; }
+bool sm89_gpu_pin_range(const uint8_t*, uint64_t, uint32_t) { return false; }
 uint64_t sm89_gpu_resident_bytes() { return 0; }
 #endif
 
