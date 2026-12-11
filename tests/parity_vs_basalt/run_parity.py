@@ -29,10 +29,13 @@ other env are inherited by the SM89 subprocess.
 """
 import argparse
 import base64
+import hashlib
 import io
 import json
 import os
+import shutil
 import statistics
+import struct
 import subprocess
 import sys
 import time
@@ -63,22 +66,127 @@ def get_json(url, timeout=30):
         return json.loads(r.read().decode())
 
 
+# ---------------- Held-table derivation ----------------
+# Basalt pinned placement (scout-verified): with fixed --expert-cache N,
+# no adaptive swaps and no elastic KV, held = first n_sized (layer,expert)
+# pairs of the frozen expert profile, where n_sized is the longest prefix
+# whose cumulative padded blob sizes fit budget = N * align256(max_blob).
+# Blob = gate+up+down summed per expert (one slot per expert unit).
+
+def layer_blob_bytes():
+    """Per-layer expert blob bytes (gate+up+down) for this pack."""
+    try:
+        sys.path.insert(0, os.path.expanduser("~/llama.cpp/gguf-py"))
+        from gguf import GGUFReader
+        rowbytes = {8: (34, 32), 12: (144, 256), 13: (176, 256), 23: (136, 256)}
+        types = {}
+        for shard in SHARDS:
+            r = GGUFReader(shard)
+            for t in r.tensors:
+                parts = t.name.split(".")
+                if len(parts) >= 3 and parts[2] in ("ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"):
+                    types[t.name] = int(str(t.tensor_type))
+        blobs = []
+        for l in range(40):
+            total = 0
+            for kind, cols, rows_per_exp in (("ffn_gate_exps", 2048, 512),
+                                             ("ffn_up_exps", 2048, 512),
+                                             ("ffn_down_exps", 512, 2048)):
+                tt = types[f"blk.{l}.{kind}.weight"]
+                bb, per = rowbytes[tt]
+                total += bb * (cols // per) * rows_per_exp
+            blobs.append(total)
+        return blobs
+    except Exception as e:
+        print(f"warning: GGUF blob derivation failed ({e}); using scout-verified table",
+              file=sys.stderr)
+        return [1835008] * 8 + [1900544] * 32
+
+
+def parse_profile(path):
+    with open(path, "rb") as f:
+        data = f.read()
+    version, nl, ne, want, n_ranked = struct.unpack_from("<5I", data, 0)
+    pairs = []
+    off = 20
+    for _ in range(n_ranked):
+        lay, exp = struct.unpack_from("<HH", data, off)
+        off += 4
+        pairs.append((lay, exp))
+    return {"version": version, "n_layers": nl, "n_expert": ne, "want": want,
+            "n_ranked": n_ranked, "pairs": pairs, "sha256": hashlib.sha256(data).hexdigest()}
+
+
+def derive_held(prof_path, expert_cache_n):
+    prof = parse_profile(prof_path)
+    blobs = layer_blob_bytes()
+    pad = lambda b: (b + 255) // 256 * 256
+    slot_bytes = pad(max(blobs))
+    budget = expert_cache_n * slot_bytes
+    total = 0
+    n_sized = 0
+    for (lay, exp) in prof["pairs"]:
+        sz = pad(blobs[lay])
+        if total + sz > budget:
+            break
+        total += sz
+        n_sized += 1
+    held = prof["pairs"][:n_sized]
+    per_layer = [0] * prof["n_layers"]
+    for lay, _ in held:
+        per_layer[lay] += 1
+    return {"prof": prof, "slot_bytes": slot_bytes, "budget": budget,
+            "n_sized": n_sized, "bytes": total, "held": held, "per_layer": per_layer}
+
+
+def derive_held_cmd(args):
+    os.makedirs(GOLDEN, exist_ok=True)
+    r = derive_held(args.prof, args.expert_cache)
+    out = args.out or os.path.join(GOLDEN, f"held_cache{args.expert_cache}.txt")
+    with open(out, "w") as f:
+        for lay, exp in r["held"]:
+            f.write(f"{lay} {exp}\n")
+    per = r["per_layer"]
+    print(f"prof {args.prof} sha256={r['prof']['sha256'][:16]} "
+          f"nl={r['prof']['n_layers']} ne={r['prof']['n_expert']} ranked={r['prof']['n_ranked']}")
+    print(f"--expert-cache {args.expert_cache}: slot_bytes={r['slot_bytes']} "
+          f"budget={r['budget']} -> n_sized={r['n_sized']} bytes={r['bytes']} "
+          f"({r['bytes']/2**30:.4f} GiB) per-layer min={min(per)} max={max(per)}")
+    print(f"held -> {out}")
+    print("verify at oracle capture: startup log 'expert cache S slots' / "
+          "'token graph hit path: R resident experts' must equal n_sized")
+    return 0
+
+
 # ---------------- Tier A ----------------
 
 def tier_a_capture_basalt(args):
     os.makedirs(GOLDEN, exist_ok=True)
-    # Pinned-placement oracle (scout protocol): --spec 0 gives T=1 windows
-    # (no cross-token window coupling), adapt-swaps 0 freezes placement.
-    # Daily config is --spec 8 + adaptive swaps; matching THAT frozen
-    # realization additionally requires Basalt's exact held table (see
-    # README) — this pinned capture is the achievable like-for-like target.
+    # Pinned-placement oracle (scout recipe): frozen profile copy + fixed
+    # --expert-cache N + adapt off + --spec 0 (T=1 windows, no cross-token
+    # coupling) + small context (no elastic KV shrink). Held table derived
+    # offline by derive-held must match the startup log slot count.
+    cache_n = args.expert_cache
+    frozen_prof = os.path.join(GOLDEN, "frozen.prof")
+    shutil.copyfile(BASALT_PROF, frozen_prof)
+    held = derive_held(frozen_prof, cache_n)
+    held_path = os.path.join(GOLDEN, f"held_cache{cache_n}.txt")
+    with open(held_path, "w") as f:
+        for lay, exp in held["held"]:
+            f.write(f"{lay} {exp}\n")
+    print(f"predicted n_sized={held['n_sized']} bytes={held['bytes']} "
+          f"(prof sha256={held['prof']['sha256'][:16]}) -> {held_path}", file=sys.stderr)
     cmd = args.oracle_cmd or [
         BASALT_BIN, "--serve", "--model", BASALT_PACK,
-        "--spec", "0", "--adapt-swaps", "0", "--peer-adapt-swaps", "0",
-        "--max-context", "262144", "--kv", "q4_0",
-        "--prefill", "4096", "--route-tail-skip", "3",
-        "--expert-profile-save", BASALT_PROF,
-        "--vram-reserve-mib", "128", "--ram-reserve-mib", "512",
+        "--expert-profile", frozen_prof,
+        "--expert-cache", str(cache_n),
+        "--adapt-swaps", "0", "--peer-adapt-swaps", "0", "--adapt-every", "0",
+        "--route-tail-skip", "3",
+        "--spec", "0",
+        "--max-context", "16384", "--kv", "q4_0",
+        "--prefill", "4096",
+        "--vram-reserve-mib", "128",
+        "--reproducible",
     ]
     print("Basalt oracle (REQUIRES GPU-FREE test window):", " ".join(cmd), file=sys.stderr)
     prompt = ",".join(str(i) for i in SPEC_PROMPT)
@@ -90,19 +198,34 @@ def tier_a_capture_basalt(args):
         line = line.strip()
         if line.startswith("T "):
             ids.append(int(line.split()[1]))
-    print(f"captured {len(ids)} ids in {time.time()-t0:.1f}s", file=sys.stderr)
+    log = p.stderr + p.stdout
+    import re
+    m = re.search(r"expert cache (\d+) slots", log) or re.search(r"token graph hit path: (\d+) resident experts", log)
+    logged = int(m.group(1)) if m else None
+    print(f"captured {len(ids)} ids in {time.time()-t0:.1f}s; logged slots={logged} "
+          f"predicted={held['n_sized']} match={logged == held['n_sized']}", file=sys.stderr)
+    if logged is not None and logged != held["n_sized"]:
+        print("WARNING: slot mismatch — held table for this capture is NOT verified; "
+              "truncate held file to logged count before SM89 compare", file=sys.stderr)
     out = os.path.join(GOLDEN, "spec140.txt")
     with open(out, "w") as f:
         f.write("\n".join(str(i) for i in ids) + "\n")
-    meta = {"cmd": cmd, "n_ids": len(ids), "captured_at": time.strftime("%Y-%m-%dT%H:%M:%S%z")}
+    meta = {"cmd": cmd, "n_ids": len(ids), "captured_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+            "expert_cache": cache_n, "predicted_n_sized": held["n_sized"],
+            "logged_slots": logged, "prof_sha256": held["prof"]["sha256"],
+            "held_file": os.path.basename(held_path)}
     with open(os.path.join(GOLDEN, "spec140.meta.json"), "w") as f:
         json.dump(meta, f, indent=2)
     print(f"golden -> {out}")
     return 0 if ids else 1
 
 
-def sm89_ids(bin_path, max_new):
+def sm89_ids(bin_path, max_new, route_tail_skip=None, held_file=None):
     env = dict(os.environ, SM89_THREADS=os.environ.get("SM89_THREADS", "12"))
+    if route_tail_skip is not None:
+        env["SM89_ROUTE_TAIL_SKIP"] = str(route_tail_skip)
+    if held_file is not None:
+        env["SM89_ROUTE_HELD_FILE"] = held_file
     cmd = [bin_path, SHARDS[0], SHARDS[1]] + [str(i) for i in SPEC_PROMPT] + [str(max_new)]
     t0 = time.time()
     p = subprocess.run(cmd, capture_output=True, text=True, timeout=1800, env=env)
@@ -117,7 +240,7 @@ def sm89_ids(bin_path, max_new):
 
 def tier_a_sm89(args):
     golden_path = os.path.join(GOLDEN, "spec140.txt")
-    ids140, wall140 = sm89_ids(args.sm89_bin, 140)
+    ids140, wall140 = sm89_ids(args.sm89_bin, 140, args.route_tail_skip, args.held_file)
     print(f"SM89 generated {len(ids140)} ids, wall {wall140:.1f}s")
     rc = 0
     if os.path.exists(golden_path):
@@ -134,7 +257,7 @@ def tier_a_sm89(args):
         print(f"NO GOLDEN at {golden_path} — run tier-a-capture-basalt in a GPU test window first")
         rc = 2
     if args.speed:
-        _, wall1 = sm89_ids(args.sm89_bin, 1)
+        _, wall1 = sm89_ids(args.sm89_bin, 1, args.route_tail_skip, args.held_file)
         rate = 139 / max(wall140 - wall1, 1e-9)
         print(f"SM89 spec decode: {rate:.1f} tok/s (139 tok / {wall140 - wall1:.1f}s diff)")
     return rc
@@ -310,10 +433,18 @@ def speed(args):
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     sub = ap.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("tier-a-capture-basalt").add_argument("--oracle-cmd", nargs="+", default=None)
+    pc = sub.add_parser("tier-a-capture-basalt")
+    pc.add_argument("--oracle-cmd", nargs="+", default=None)
+    pc.add_argument("--expert-cache", type=int, default=1129)
+    pd = sub.add_parser("derive-held")
+    pd.add_argument("--prof", default=BASALT_PROF)
+    pd.add_argument("--expert-cache", type=int, default=1129)
+    pd.add_argument("--out", default=None)
     p = sub.add_parser("tier-a-sm89")
     p.add_argument("--sm89-bin", default=os.path.join(REPO, "build/test_model"))
     p.add_argument("--speed", action="store_true")
+    p.add_argument("--route-tail-skip", type=int, default=None)
+    p.add_argument("--held-file", default=None)
     p = sub.add_parser("tier-b")
     p.add_argument("--basalt-url", default="http://127.0.0.1:8090")
     p.add_argument("--sm89-url", default="http://127.0.0.1:8092")
@@ -327,6 +458,7 @@ def main():
     p.add_argument("--sm89-bin", default=os.path.join(REPO, "build/test_model"))
     args = ap.parse_args()
     fn = {"tier-a-capture-basalt": tier_a_capture_basalt,
+          "derive-held": derive_held_cmd,
           "tier-a-sm89": tier_a_sm89,
           "tier-b": tier_b,
           "tier-b-capture-basalt": tier_b_capture_basalt,

@@ -30,12 +30,21 @@ reproducing its draft windows and swap history; that frozen realization
 is recorded as the closest-equivalence gap if it proves unreachable.
 
 ```sh
+# Derive the held table offline (CPU-only, read-only): first n_sized pairs
+# of the frozen profile ranking fit budget = N * align256(max blob).
+# Verified: N=1129 -> 1134 slots, 2143879168 B, per-layer 5..46.
+python3 tests/parity_vs_basalt/run_parity.py derive-held --expert-cache 1129
+
 # Capture Basalt golden (GPU test window only — oracle needs the dGPU;
-# stop the daily basalt-server service first):
+# stop the daily basalt-server service first). Pinned recipe: frozen
+# profile copy, --expert-cache 1129, adapt off, --spec 0, ctx 16384.
+# The capture verifies predicted n_sized against the startup slot log.
 python3 tests/parity_vs_basalt/run_parity.py tier-a-capture-basalt
 
-# SM89 side (CPU binary shown; build-gpu/test_model for the GPU build):
-python3 tests/parity_vs_basalt/run_parity.py tier-a-sm89 --speed
+# SM89 side with the same held table + R3 (CPU binary shown;
+# build-gpu/test_model for the GPU build):
+python3 tests/parity_vs_basalt/run_parity.py tier-a-sm89 --speed \
+    --route-tail-skip 3 --held-file tests/parity_vs_basalt/golden/held_cache1129.txt
 ```
 
 Exit 0 = token-identical over all 140 ids (route-tail-skip R3 must be
