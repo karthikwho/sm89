@@ -283,6 +283,10 @@ def sm89_ids(bin_path, max_new, route_tail_skip=None, held_file=None,
         env["SM89_ROUTE_HELD_FILE"] = held_file
     if float_acts:
         env["SM89_FLOAT_ACTS"] = "1"
+        # Tier-A recipe purity: adaptive pinning / GPU decode attention
+        # change expert/KV path mix vs the pinned oracle; keep off here.
+        env.setdefault("SM89_ADAPT_PIN", "0")
+        env.setdefault("SM89_GPU_ATTN_DECODE", "0")
     if route_from_pos is not None:
         env["SM89_ROUTE_FROM_POS"] = str(route_from_pos)
     cmd = [bin_path, SHARDS[0], SHARDS[1]] + [str(i) for i in SPEC_PROMPT] + [str(max_new)]

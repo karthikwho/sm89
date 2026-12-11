@@ -232,9 +232,11 @@ void mv_slice(const TensorRef& t, int64_t row0, int64_t nrows, const float* x, f
 // GPU-resident SSM delta state (env opt-in; CPU state stays authoritative
 // for snapshots via sync hooks in save/restore/reset).
 static bool adapt_pin_wanted() {
+    // Default ON (verified token-identical vs static pinning on 512-token
+    // benches); SM89_ADAPT_PIN=0 disables (e.g. Tier-A recipe purity).
     static const bool yes = [] {
         const char* e = std::getenv("SM89_ADAPT_PIN");
-        return e && e[0] == '1';
+        return !(e && e[0] == '0');
     }();
     return yes;
 }
@@ -258,17 +260,21 @@ static int64_t gpu_attn_decode_minpos() {
 }
 
 static bool gpu_hc_wanted() {
+    // Default ON (token-identical vs CPU hc_read on spec148/512 benches);
+    // SM89_GPU_HC=0 disables.
     static const bool yes = [] {
         const char* e = std::getenv("SM89_GPU_HC");
-        return e && e[0] == '1';
+        return !(e && e[0] == '0');
     }();
     return yes;
 }
 
 static bool gpu_ssm_wanted() {
+    // Default ON (bit-exact vs CPU gated_delta_step, unit-verified);
+    // SM89_GPU_SSM=0 disables.
     static const bool yes = [] {
         const char* e = std::getenv("SM89_GPU_SSM");
-        return e && e[0] == '1';
+        return !(e && e[0] == '0');
     }();
     return yes;
 }
