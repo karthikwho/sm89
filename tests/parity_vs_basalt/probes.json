@@ -1,0 +1,44 @@
+{
+  "comment": "Tier-B HTTP chat probes (temp=0 always). Vision probe text is injected at runtime; longctx prompt is generated at runtime with --longctx. Basalt daily defaults: temperature=1.0/top_p=0.95/top_k=20 — every probe sets temperature=0 explicitly.",
+  "probes": [
+    {
+      "name": "france",
+      "payload": {
+        "messages": [{"role": "user", "content": "What is the capital of France? Answer in one short sentence."}],
+        "temperature": 0, "max_tokens": 2048
+      }
+    },
+    {
+      "name": "france-off",
+      "payload": {
+        "messages": [{"role": "user", "content": "What is the capital of France? Answer in one short sentence."}],
+        "temperature": 0, "max_tokens": 64, "enable_thinking": false
+      }
+    },
+    {
+      "name": "coding",
+      "payload": {
+        "messages": [{"role": "user", "content": "Write a Python function fizzbuzz(n) returning the list of strings for 1..n ('FizzBuzz' for multiples of 15). Output only the code block."}],
+        "temperature": 0, "max_tokens": 1024, "enable_thinking": false
+      }
+    },
+    {
+      "name": "trap",
+      "payload": {
+        "messages": [{"role": "user", "content": "A bat and a ball cost $1.10 in total. The bat costs $1.00 more than the ball. How much does the ball cost? Reply with exactly one line: 'The ball costs $X.XX'."}],
+        "temperature": 0, "max_tokens": 512
+      }
+    },
+    {
+      "name": "vision-1080p",
+      "payload": {
+        "temperature": 0, "max_tokens": 256, "enable_thinking": false,
+        "messages": [{"role": "user", "content": [
+          {"type": "image_url", "image_url": {"url": "__VISION_DATA_URL__"}},
+          {"type": "text", "text": "Describe this image exactly: background color; the rectangle's color and quadrant; the circle's color and position; any text, transcribed verbatim."}
+        ]}]
+      },
+      "vision": true
+    }
+  ]
+}

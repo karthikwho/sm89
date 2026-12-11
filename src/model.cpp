@@ -291,6 +291,7 @@ struct ModelImpl {
     std::vector<AttnRuntime> attn;
     std::vector<uint32_t> seq;  // tokens processed so far (PLE predecessors)
     int64_t pos = 0;
+    int64_t route_from_pos = INT64_MAX;  // route-tail-skip active for pos >= this (last prompt token onward)
 
     // scratch (sized in load)
     std::vector<float> R, mixed, block_out, xn, lo_buf, up_buf, inject;
@@ -439,6 +440,40 @@ void Model::load(const std::vector<std::string>& gguf_paths) {
     cfg_.hidden = meta_i64(meta, "qwen4exp.embedding_length", 0);
     cfg_.expert_count = meta_i64(meta, "qwen4exp.expert_count", 0);
     cfg_.expert_used = meta_i64(meta, "qwen4exp.expert_used_count", 0);
+    // Basalt route-tail-skip parity (see ModelConfig). Env-driven so the
+    // parity harness (tests/parity_vs_basalt) and test_model can use it
+    // without CLI plumbing: SM89_ROUTE_TAIL_SKIP=R,
+    // SM89_ROUTE_HELD_FILE=<text file, one "<layer> <expert>" pair per line>.
+    if (const char* e = std::getenv("SM89_ROUTE_TAIL_SKIP")) {
+        cfg_.route_tail_skip = std::atoll(e);
+        if (cfg_.route_tail_skip < 0 ||
+            (cfg_.expert_used > 0 && cfg_.route_tail_skip >= cfg_.expert_used)) {
+            std::fprintf(stderr,
+                         "model: SM89_ROUTE_TAIL_SKIP=%lld out of range [1,%lld); disabling\n",
+                         (long long) cfg_.route_tail_skip, (long long) cfg_.expert_used);
+            cfg_.route_tail_skip = 0;
+        }
+    }
+    if (cfg_.route_tail_skip > 0) {
+        cfg_.route_held.assign((size_t) cfg_.block_count * (size_t) cfg_.expert_count, 0);
+        if (const char* hf = std::getenv("SM89_ROUTE_HELD_FILE")) {
+            if (FILE* f = std::fopen(hf, "r")) {
+                long long lay = 0, exp = 0;
+                int64_t n_held = 0;
+                while (std::fscanf(f, "%lld %lld", &lay, &exp) == 2) {
+                    if (lay >= 0 && lay < cfg_.block_count && exp >= 0 && exp < cfg_.expert_count) {
+                        cfg_.route_held[(size_t) lay * (size_t) cfg_.expert_count + (size_t) exp] = 1;
+                        ++n_held;
+                    }
+                }
+                std::fclose(f);
+                std::fprintf(stderr, "model: route-tail-skip R=%lld held=%lld experts from %s\n",
+                             (long long) cfg_.route_tail_skip, (long long) n_held, hf);
+            } else {
+                std::fprintf(stderr, "model: cannot open SM89_ROUTE_HELD_FILE %s (held=none)\n", hf);
+            }
+        }
+    }
     cfg_.expert_ffn = meta_i64(meta, "qwen4exp.expert_feed_forward_length", 0);
     cfg_.shared_expert_ffn = meta_i64(meta, "qwen4exp.expert_shared_feed_forward_length", cfg_.expert_ffn);
     cfg_.head_count = meta_i64(meta, "qwen4exp.attention.head_count", 0);
@@ -681,6 +716,7 @@ void Model::reset() {
     std::fill(st.ple_hist.begin(), st.ple_hist.end(), 0.0f);
     st.seq.clear();
     st.pos = 0;
+    st.route_from_pos = INT64_MAX;
 }
 
 namespace {
@@ -980,37 +1016,65 @@ uint32_t step_token(ModelImpl& st, const ModelConfig& cfg, uint32_t token) {
             double wsum = 0.0;
             for (int64_t i = 0; i < kk; ++i) wsum += (double) wts[i];
             const double wsc = std::max(wsum, 6.103515625e-05);  // 2^-14
+            // Basalt --route-tail-skip (T=1 form): drop entries ranked >= R
+            // whose expert no GPU holds; survivors keep wts/wsc with NO
+            // renormalisation (wsc frozen above). Decode-only: active from
+            // the last prompt token onward (route_from_pos). Window coupling
+            // across batch/spec rows is a Phase-4 concern (see
+            // tests/parity_vs_basalt/README.md).
+            bool drop[64] = {};
+            if (cfg.route_tail_skip > 0 && pos >= st.route_from_pos) {
+                for (int64_t i = 0; i < kk; ++i) {
+                    int64_t rank = 0;
+                    for (int64_t j = 0; j < kk; ++j)
+                        if (wts[j] > wts[i] || (wts[j] == wts[i] && j < i)) ++rank;
+                    const bool held = !cfg.route_held.empty() &&
+                                      cfg.route_held[(size_t) l * (size_t) cfg.expert_count +
+                                                     (size_t) ids[i]] != 0;
+                    drop[i] = !held && rank >= cfg.route_tail_skip;
+                }
+            }
             const int64_t rows_per = w.ffn_gate_exps.rows();
             const int64_t ffn = cfg.expert_ffn;
             // Grouped GPU expert path (one launch per matrix for all picked
             // experts); falls back to the per-expert CPU loop on any failure.
             bool grouped = false;
             {
+                // Compact survivors (dropped entries contribute exactly 0;
+                // skipping their compute is FP-exact vs zero-weight terms).
                 int32_t ids32[64];
-                for (int64_t i = 0; i < kk; ++i) ids32[i] = ids[i];
+                float gwts[64];
+                int64_t kkg = 0;
+                for (int64_t i = 0; i < kk; ++i) {
+                    if (drop[i]) continue;
+                    ids32[kkg] = ids[i];
+                    gwts[kkg] = (float) ((double) wts[i] / wsc);
+                    ++kkg;
+                }
                 const uint64_t gstride = (uint64_t) rows_per * (uint64_t) row_bytes(w.ffn_gate_exps.type, N);
                 const uint64_t ustride = (uint64_t) rows_per * (uint64_t) row_bytes(w.ffn_up_exps.type, N);
                 const uint64_t dstride = (uint64_t) w.ffn_down_exps.rows() * (uint64_t) row_bytes(w.ffn_down_exps.type, ffn);
-                grouped = kernels::experts_matvec(w.ffn_gate_exps.type, w.ffn_gate_exps.data, gstride,
-                                                  ids32, kk, ffn, N, st.mixed.data(), 0, st.egate_all.data()) &&
+                grouped = kkg > 0 &&
+                          kernels::experts_matvec(w.ffn_gate_exps.type, w.ffn_gate_exps.data, gstride,
+                                                  ids32, kkg, ffn, N, st.mixed.data(), 0, st.egate_all.data()) &&
                           kernels::experts_matvec(w.ffn_up_exps.type, w.ffn_up_exps.data, ustride,
-                                                  ids32, kk, ffn, N, st.mixed.data(), 0, st.eup_all.data());
+                                                  ids32, kkg, ffn, N, st.mixed.data(), 0, st.eup_all.data());
                 if (grouped) {
-                    kernels::silu_mul(st.egate_all.data(), st.eup_all.data(), kk * ffn);
+                    kernels::silu_mul(st.egate_all.data(), st.eup_all.data(), kkg * ffn);
                     grouped = kernels::experts_matvec(w.ffn_down_exps.type, w.ffn_down_exps.data, dstride,
-                                                      ids32, kk, N, ffn, st.egate_all.data(), ffn,
+                                                      ids32, kkg, N, ffn, st.egate_all.data(), ffn,
                                                       st.edown_all.data());
                 }
                 if (grouped) {
-                    for (int64_t i = 0; i < kk; ++i) {
-                        const float wgt = (float) ((double) wts[i] / wsc);
+                    for (int64_t i = 0; i < kkg; ++i) {
                         const float* ed = st.edown_all.data() + (size_t) i * (size_t) N;
-                        for (int64_t j = 0; j < N; ++j) out[j] += wgt * ed[j];
+                        for (int64_t j = 0; j < N; ++j) out[j] += gwts[i] * ed[j];
                     }
                 }
             }
             if (!grouped) {
                 for (int64_t i = 0; i < kk; ++i) {
+                    if (drop[i]) continue;
                     const int e = ids[i];
                     const float wgt = (float) ((double) wts[i] / wsc);
                     const uint8_t* gbase = w.ffn_gate_exps.data + (size_t) e * (size_t) rows_per * (size_t) row_bytes(w.ffn_gate_exps.type, N);
@@ -1075,6 +1139,12 @@ std::vector<uint32_t> Model::generate(const std::vector<uint32_t>& prompt, int m
     if (max_new <= 0 || prompt.empty()) return {};
     reset();
     ModelImpl& st = state_->impl;
+    // Basalt applies route-tail-skip from the last prompt token onward
+    // (it is processed by the first decode verify window); prompt tokens
+    // before it are exact.
+    st.route_from_pos = (cfg_.route_tail_skip > 0 && !prompt.empty())
+                            ? (int64_t) prompt.size() - 1
+                            : INT64_MAX;
     uint32_t next = 0;
     for (uint32_t tok : prompt) {
         if (tok >= st.vocab) throw std::runtime_error("model: prompt token out of vocab");

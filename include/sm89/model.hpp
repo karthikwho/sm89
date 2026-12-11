@@ -30,6 +30,13 @@ struct ModelConfig {
     uint32_t eos_id = 0;
     uint32_t pad_id = 0;
     uint32_t image_id = 0;
+    // Basalt --route-tail-skip parity (docs/precision/quality.md:21-33):
+    // R=0 off. In decode (last prompt token onward), routed-expert entries
+    // ranked >= R whose (layer,expert) is held by no GPU are dropped
+    // (weight zeroed, no renorm). route_held is the [block_count x
+    // expert_count] GPU-residency table; empty means nothing held.
+    int64_t route_tail_skip = 0;
+    std::vector<char> route_held;
 };
 
 // Qwen4-35B-A3B (qwen4exp) forward model: hybrid SSM/full-attention blocks with

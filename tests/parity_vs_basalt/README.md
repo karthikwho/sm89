@@ -1,0 +1,84 @@
+# SM89 vs Basalt-Ada parity harness (75% milestone gate)
+
+Goal: SM89 must completely match Basalt-Ada's current daily-driver behavior
+on this rig — same speed, token-identical output at temp=0. This directory
+is the re-runnable evidence harness. Basalt daily config (2026-12-11):
+`--max-context 262144 --kv q4_0 --spec 8 --vision dynamic
+--route-tail-skip 3 --prefill 4096 --prompt-cache-every 16384
+--expert-profile-save …/qwen4-coding.prof --vram-reserve-mib 128
+--ram-reserve-mib 512`, sampling defaults temp 1.0/top_p 0.95/top_k 20
+(probes always send temperature=0 explicitly).
+
+## Tier A — raw token ids (the true parity check)
+
+Basalt HTTP has no `/v1/completions`. Its stdin oracle
+(`bin/basalt --serve …`, then `GEN 140 temperature=0 <ids>` → `T <id>`)
+is the like-for-like greedy raw-id path, mirrored by SM89's `test_model`.
+
+**Route-tail-skip replication (implemented in SM89):** `--route-tail-skip R`
+is a weight-rank threshold, not a layer count: in decode windows, routed
+entries ranked ≥ R whose `(layer, expert)` is held by no GPU are dropped
+(weight zeroed, survivors NOT renormalized, shared expert untouched).
+SM89 implements the T=1 form (`SM89_ROUTE_TAIL_SKIP=R`,
+`SM89_ROUTE_HELD_FILE=<layer expert pairs>`, active from the last prompt
+token onward). Token-identity vs the oracle additionally requires
+(a) the oracle's exact held table at capture time (placement snapshot),
+and (b) T=1 windows — the harness therefore captures with a **pinned
+oracle** (`--spec 0 --adapt-swaps 0 --peer-adapt-swaps 0`). Matching the
+daily `--spec 8` + adaptive realization token-for-token also requires
+reproducing its draft windows and swap history; that frozen realization
+is recorded as the closest-equivalence gap if it proves unreachable.
+
+```sh
+# Capture Basalt golden (GPU test window only — oracle needs the dGPU;
+# stop the daily basalt-server service first):
+python3 tests/parity_vs_basalt/run_parity.py tier-a-capture-basalt
+
+# SM89 side (CPU binary shown; build-gpu/test_model for the GPU build):
+python3 tests/parity_vs_basalt/run_parity.py tier-a-sm89 --speed
+```
+
+Exit 0 = token-identical over all 140 ids (route-tail-skip R3 must be
+replicated in SM89 for this to pass; without it expect a first-diff
+within a few tokens from accumulation-order + R3 divergence).
+
+## Tier B — HTTP chat probes
+
+```sh
+# Basalt on :8090 (daily), SM89 serve on :8092:
+build-gpu/sm89-inspect serve <shard1> <shard2> --port 8092 &
+python3 tests/parity_vs_basalt/run_parity.py tier-b --vision --longctx
+```
+
+Compares `reasoning_content + content` exactly at temp=0. Expected to
+FAIL until SM89's server replicates Basalt's chat-template behavior
+(effort sentence, thinking on/off endings, vision preprocessing) —
+the harness reports per-probe PASS/FAIL honestly.
+
+## Speed
+
+```sh
+python3 tests/parity_vs_basalt/run_parity.py speed
+```
+
+Basalt: `timings.predicted_per_second` median ×3 (idle server only,
+`cache_n` recorded). SM89: spec-prompt 1-vs-140 wall-time diff.
+Anchors to beat: Basalt short-context weighted decode 59.0 tok/s,
+live Claude instantaneous ~66 tok/s (snapshot values — re-derive both
+anchors in the same session as any comparison).
+
+## Pitfalls (from Basalt docs + journal, 2026-12-11)
+
+- Daily Basalt is stateful: adaptive tier moves experts during decode,
+  prompt-cache checkpoints change prefill chunking/rounding, and the
+  expert profile is rewritten while serving. "Token-identical vs daily"
+  is a frozen realization — always record cache state (`cache_n`,
+  `/props` template hash, profile mtime) with a capture.
+- `--route-tail-skip 3` drops experts ranked ≤3 in decode windows only
+  (prefill/drafter unaffected), zeroing weights without renormalization.
+- Vision token counts depend on lendable expert slots (dynamic mode) —
+  record `usage.prompt_tokens` and `[vision]` journal lines per capture.
+- Single-slot server: any timing run overlapping Claude traffic is void
+  (TTFT absorbs prior generations; `decode_ms` is wall clock).
+- Fresh elastic KV ceiling was 219392 (`/v1/status`); aged states wall
+  at ~174K. A longctx refusal can be environment state, not divergence.
