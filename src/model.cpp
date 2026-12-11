@@ -459,6 +459,33 @@ void rope_heads3(float* heads, int64_t n_head, int64_t head_dim, const int64_t p
         std::memcpy(heads + h * head_dim, packed.data() + h * dim, (size_t) dim * sizeof(float));
 }
 
+uint16_t f32_to_f16(float f) {
+    uint32_t x;
+    std::memcpy(&x, &f, 4);
+    const uint32_t sign = (x >> 16) & 0x8000u;
+    int exp = (int) ((x >> 23) & 0xFF) - 112;
+    uint32_t mant = x & 0x7FFFFFu;
+    if (exp >= 31) return (uint16_t) (sign | 0x7C00u);       // inf/nan saturate
+    if (exp <= 0) {
+        if (exp < -10) return (uint16_t) sign;              // flush to zero
+        mant |= 0x800000u;
+        const int shift = 14 - exp;
+        const uint32_t round = (uint32_t) (1u << (shift - 1));
+        return (uint16_t) (sign | ((mant + round) >> shift));
+    }
+    // round to nearest even on mantissa LSB
+    uint32_t m = mant;
+    const uint32_t rb = m & 0xFFFu;
+    m >>= 12;
+    if (rb > 0x800u || (rb == 0x800u && (m & 1u))) ++m;
+    if (m & 0x400u) {  // mantissa overflow into exponent
+        m = 0;
+        ++exp;
+        if (exp >= 31) return (uint16_t) (sign | 0x7C00u);
+    }
+    return (uint16_t) (sign | ((uint32_t) exp << 10) | m);
+}
+
 std::array<int64_t, 3> cell_triple(const ModelImpl& st, int64_t cell) {
     if (cell < (int64_t) st.pos3.size()) return st.pos3[(size_t) cell];
     const int64_t c = st.mrope_cursor + (cell - (int64_t) st.pos3.size());
@@ -1710,12 +1737,52 @@ std::vector<uint32_t> step_batch(ModelImpl& st, const ModelConfig& cfg, const ui
                     ap.dead_set = ar.dead_set;
                 }
             }
-            // Phase B (parallel over queries): selection + attention.
-            // KV/pooled prefixes are complete; per-query truncation uses
-            // n_kv = pos_b+1 exactly as sequential decoding.
+            // Upload this chunk's KV cells to the GPU cache (Q8_0 blocks) for
+            // GPU attention below. Quantization is per (cell, kvhead, 32-block).
+            bool kv_ok = false;
+            {
+                static const bool gpu_attn_on = [] {
+                    const char* e = std::getenv("SM89_GPU_ATTN");
+                    return !(e && e[0] == '0');
+                }();
+                if (gpu_attn_on) {
+                    const int64_t nblk = NKV * (HD / 32);
+                    std::vector<uint8_t> kq((size_t) B * nblk * 34), vq((size_t) B * nblk * 34);
+                    auto quantize_rows = [&](const float* src, std::vector<uint8_t>& dst) {
+                        kernels::parallel_for_chunks(B * nblk, (int64_t) B * nblk * 32,
+                                                     [&](int64_t i0, int64_t i1) {
+                            for (int64_t idx = i0; idx < i1; ++idx) {
+                                const int64_t b = idx / nblk;
+                                const float* row =
+                                    src + (size_t) idx * 32;  // (b,kvh,blk) lays out [b][kvh][blk] like src rows
+                                float amax = 0.0f;
+                                for (int i = 0; i < 32; ++i) amax = std::max(amax, std::fabs(row[i]));
+                                uint8_t* blk = dst.data() + (size_t) idx * 34;
+                                const float scale = amax / 127.0f;
+                                const uint16_t sbits = f32_to_f16(scale);
+                                std::memcpy(blk, &sbits, 2);
+                                if (scale > 0.0f) {
+                                    const float inv = 1.0f / scale;
+                                    for (int i = 0; i < 32; ++i) {
+                                        int v = (int) std::lrint(row[i] * inv);
+                                        blk[2 + i] = (uint8_t) (int8_t) std::max(-127, std::min(127, v));
+                                    }
+                                } else {
+                                    std::memset(blk + 2, 0, 32);
+                                }
+                                (void) b;
+                            }
+                        });
+                    };
+                    quantize_rows(k_all.data(), kq);
+                    quantize_rows(v_all.data(), vq);
+                    kv_ok = sm89_gpu_kv_upload((int) l, pos0, kq.data(), vq.data(), B, NKV, HD);
+                }
+            }
+            // Phase B1 (parallel over queries): indexer selection only.
+            std::vector<std::vector<int>> sel_all((size_t) B);
             kernels::parallel_for_chunks(B, (int64_t) (B * NH * HD), [&](int64_t b0, int64_t b1) {
-                std::vector<float> block_scores, scores;
-                std::vector<int> sel;
+                std::vector<float> block_scores;
                 for (int64_t b = b0; b < b1; ++b) {
                     const int64_t pos = pos0 + b;
                     const float* iq = iq_all.data() + (size_t) b * st.idx_heads * st.idx_dim;
@@ -1736,9 +1803,10 @@ std::vector<uint32_t> step_batch(ModelImpl& st, const ModelConfig& cfg, const ui
                         block_scores[(size_t) bb2] = block_score(ar.pooled.data() + (size_t) bb2 * st.idx_dim);
                     if (n_kv % block != 0) block_scores[(size_t) n_bid] = block_score(ar.dead) + 1e9f;
                     const int64_t width = std::min(n_kv, st.idx_topk + block - 1);
-                    sel.clear();
+                    std::vector<int>& sel = sel_all[(size_t) b];
                     if (n_kv <= width) {
-                        for (int64_t i = 0; i < n_kv; ++i) sel.push_back((int) i);
+                        sel.resize((size_t) n_kv);
+                        for (int64_t i = 0; i < n_kv; ++i) sel[(size_t) i] = (int) i;
                     } else {
                         std::vector<int> ids((size_t) n_kv);
                         for (int64_t i = 0; i < n_kv; ++i) ids[(size_t) i] = (int) i;
@@ -1752,33 +1820,67 @@ std::vector<uint32_t> step_batch(ModelImpl& st, const ModelConfig& cfg, const ui
                         std::sort(ids.begin(), ids.end());
                         sel = std::move(ids);
                     }
-                    scores.assign(sel.size(), 0.0f);
-                    float* oh_all = attn_out_all.data() + (size_t) b * NH * HD;
-                    const float* qn = qnorm_all.data() + (size_t) b * NH * HD;
-                    const float* qfull_b = q_all.data() + (size_t) b * NH * 2 * HD;
-                    for (int64_t h = 0; h < NH; ++h) {
-                        const int64_t kvh = h / (NH / NKV);
-                        const float* qh = qn + h * HD;
-                        for (size_t j = 0; j < sel.size(); ++j) {
-                            const float* kk = ar.kcache.data() + ((size_t) sel[j] * NKV + kvh) * HD;
-                            float d = 0.0f;
-                            for (int64_t i = 0; i < HD; ++i) d += qh[i] * kk[i];
-                            scores[j] = d * scale;
-                        }
-                        kernels::softmax(scores.data(), (int64_t) sel.size());
-                        float* oh = oh_all + h * HD;
-                        std::memset(oh, 0, (size_t) HD * sizeof(float));
-                        for (size_t j = 0; j < sel.size(); ++j) {
-                            const float wgt = scores[j];
-                            if (wgt == 0.0f) continue;
-                            const float* vv = ar.vcache.data() + ((size_t) sel[j] * NKV + kvh) * HD;
-                            for (int64_t i = 0; i < HD; ++i) oh[i] += wgt * vv[i];
-                        }
-                        const float* gate_h = qfull_b + h * 2 * HD + HD;
-                        for (int64_t i = 0; i < HD; ++i) oh[i] *= sigmoidf(gate_h[i]);
-                    }
                 }
             });
+            // Phase B2: GPU attention if KV resident, else CPU compute.
+            bool gpu_attn_done = false;
+            if (kv_ok) {
+                int64_t width_max = 0;
+                for (auto& s : sel_all) width_max = std::max(width_max, (int64_t) s.size());
+                std::vector<int32_t> sel_flat((size_t) B * width_max, 0), counts((size_t) B);
+                for (int64_t b = 0; b < B; ++b) {
+                    counts[(size_t) b] = (int32_t) sel_all[(size_t) b].size();
+                    for (size_t i = 0; i < sel_all[(size_t) b].size(); ++i)
+                        sel_flat[(size_t) b * width_max + i] = sel_all[(size_t) b][i];
+                }
+                gpu_attn_done = sm89_gpu_attention((int) l, qnorm_all.data(), B, NH, NKV, HD,
+                                                   sel_flat.data(), counts.data(), width_max,
+                                                   attn_out_all.data());
+            }
+            if (gpu_attn_done) {
+                kernels::parallel_for_chunks(B * NH, (int64_t) B * NH * HD,
+                                             [&](int64_t r0, int64_t r1) {
+                    for (int64_t rr = r0; rr < r1; ++rr) {
+                        const int64_t b = rr / NH, h = rr - b * NH;
+                        float* oh = attn_out_all.data() + ((size_t) b * NH + h) * HD;
+                        const float* gate_h =
+                            q_all.data() + (size_t) b * NH * 2 * HD + h * 2 * HD + HD;
+                        for (int64_t i = 0; i < HD; ++i) oh[i] *= sigmoidf(gate_h[i]);
+                    }
+                });
+            } else {
+                kernels::parallel_for_chunks(B, (int64_t) (B * NH * HD), [&](int64_t b0, int64_t b1) {
+                    std::vector<float> scores;
+                    for (int64_t b = b0; b < b1; ++b) {
+                        const std::vector<int>& sel = sel_all[(size_t) b];
+                        scores.assign(sel.size(), 0.0f);
+                        float* oh_all = attn_out_all.data() + (size_t) b * NH * HD;
+                        const float* qn = qnorm_all.data() + (size_t) b * NH * HD;
+                        const float* qfull_b = q_all.data() + (size_t) b * NH * 2 * HD;
+                        for (int64_t h = 0; h < NH; ++h) {
+                            const int64_t kvh = h / (NH / NKV);
+                            const float* qh = qn + h * HD;
+                            for (size_t j = 0; j < sel.size(); ++j) {
+                                const float* kk = ar.kcache.data() + ((size_t) sel[j] * NKV + kvh) * HD;
+                                float d = 0.0f;
+                                for (int64_t i = 0; i < HD; ++i) d += qh[i] * kk[i];
+                                scores[j] = d * scale;
+                            }
+                            kernels::softmax(scores.data(), (int64_t) sel.size());
+                            float* oh = oh_all + h * HD;
+                            std::memset(oh, 0, (size_t) HD * sizeof(float));
+                            for (size_t j = 0; j < sel.size(); ++j) {
+                                const float wgt = scores[j];
+                                if (wgt == 0.0f) continue;
+                                const float* vv = ar.vcache.data() + ((size_t) sel[j] * NKV + kvh) * HD;
+                                for (int64_t i = 0; i < HD; ++i) oh[i] += wgt * vv[i];
+                            }
+                            const float* gate_h = qfull_b + h * 2 * HD + HD;
+                            for (int64_t i = 0; i < HD; ++i) oh[i] *= sigmoidf(gate_h[i]);
+                        }
+                    }
+                });
+            }
             mvb(w.attn_output, attn_out_all.data(), block_out.data());
         }
 

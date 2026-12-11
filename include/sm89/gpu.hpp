@@ -30,6 +30,22 @@ bool sm89_gpu_experts_matvec(uint32_t type, const uint8_t* base,
                              const float* x, int64_t x_stride_elems, float* y,
                              bool upload_misses);
 
+// GPU-resident KV cache (Q8_0 blocks: {f16 scale, int8[32]} per 32-elem
+// chunk) for step_batch attention. kv_upload appends n_rows cells starting
+// at cell0 for one attention layer; buffers grow to a cell cap (env
+// SM89_GPU_KV_CELLS, default 65536) and fail (false) beyond it.
+// Layout per buffer: [cell][nkv][hd/32][34] bytes.
+bool sm89_gpu_kv_upload(int layer, int64_t cell0, const uint8_t* k_q8,
+                        const uint8_t* v_q8, int64_t n_rows, int64_t nkv, int64_t hd);
+
+// Dense attention over resident KV: Q[B][NH][HD] f32 (host), sel[B][width]
+// int32 cell indices + counts[B]; writes out[B][NH][HD] f32 (host).
+// Gate sigmoid is NOT applied (caller applies it). Returns false to fall
+// back to CPU attention.
+bool sm89_gpu_attention(int layer, const float* Q, int64_t B, int64_t NH, int64_t NKV,
+                        int64_t HD, const int32_t* sel, const int32_t* counts,
+                        int64_t width, float* out);
+
 // Flattened variant: entry i reads x + (i / group_size) * x_group_stride.
 bool sm89_gpu_experts_matvec_flat(uint32_t type, const uint8_t* base,
                                   uint64_t expert_stride_bytes, const int32_t* ids,

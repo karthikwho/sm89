@@ -39,6 +39,13 @@ bool sm89_gpu_experts_matvec_flat(uint32_t, const uint8_t*, uint64_t, const int3
 }
 bool sm89_gpu_promote_expert(uint32_t, const uint8_t*, uint64_t) { return false; }
 bool sm89_gpu_pin_range(const uint8_t*, uint64_t, uint32_t) { return false; }
+bool sm89_gpu_kv_upload(int, int64_t, const uint8_t*, const uint8_t*, int64_t, int64_t, int64_t) {
+    return false;
+}
+bool sm89_gpu_attention(int, const float*, int64_t, int64_t, int64_t, int64_t, const int32_t*,
+                        const int32_t*, int64_t, float*) {
+    return false;
+}
 uint64_t sm89_gpu_resident_bytes() { return 0; }
 #endif
 
