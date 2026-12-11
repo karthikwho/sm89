@@ -670,8 +670,8 @@ static bool experts_matvec_gpu_impl(uint32_t type, const uint8_t* base,
     // Upload (or hit) each expert slice in the LRU expert cache. In
     // hit-only mode (upload_misses=false) bail out before touching anything
     // unless every slice is already resident.
-    void* host_ptrs[64];
-    if (n_exp > 64) return false;
+    std::vector<void*> host_ptrs((size_t) n_exp);
+    if (n_exp > 16384) return false;
     if (!upload_misses) {
         const size_t slice_bytes = (size_t)rows_per * rb;
         for (int64_t i = 0; i < n_exp; ++i) {
@@ -684,7 +684,7 @@ static bool experts_matvec_gpu_impl(uint32_t type, const uint8_t* base,
         if (!upload(slice, (size_t)rows_per * rb, type, true, &host_ptrs[i])) return false;
     }
     if (!ensure_buffer(&st.pbuf, &st.pcap, (size_t)n_exp * sizeof(void*))) return false;
-    GPU_CHECK(cudaMemcpy(st.pbuf, host_ptrs, (size_t)n_exp * sizeof(void*),
+    GPU_CHECK(cudaMemcpy(st.pbuf, host_ptrs.data(), (size_t)n_exp * sizeof(void*),
                          cudaMemcpyHostToDevice));
     const int64_t x_elems =
         x_stride_elems ? ((n_exp + x_group - 1) / x_group) * x_stride_elems : cols;
