@@ -1,0 +1,74 @@
+{
+  "france-off": {
+    "text": "The capital of France is Paris.",
+    "usage": {
+      "prompt_tokens": 36,
+      "completion_tokens": 8,
+      "total_tokens": 44,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      }
+    },
+    "timings": {
+      "cache_n": 0,
+      "prompt_n": 36,
+      "prompt_ms": 543.5,
+      "prompt_per_token_ms": 15.097,
+      "prompt_per_second": 66.2,
+      "predicted_n": 8,
+      "predicted_ms": 258.1,
+      "predicted_per_token_ms": 32.263,
+      "predicted_per_second": 31.0,
+      "draft_n": 9,
+      "draft_n_accepted": 8
+    }
+  },
+  "coding": {
+    "text": "```python\ndef fizzbuzz(n):\n    return ['FizzBuzz' if i % 15 == 0 else 'Fizz' if i % 3 == 0 else 'Buzz' if i % 5 == 0 else str(i) for i in range(1, n + 1)]\n```",
+    "usage": {
+      "prompt_tokens": 58,
+      "completion_tokens": 67,
+      "total_tokens": 125,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      }
+    },
+    "timings": {
+      "cache_n": 0,
+      "prompt_n": 58,
+      "prompt_ms": 566.6,
+      "prompt_per_token_ms": 9.769,
+      "prompt_per_second": 102.4,
+      "predicted_n": 67,
+      "predicted_ms": 986.2,
+      "predicted_per_token_ms": 14.719,
+      "predicted_per_second": 67.9,
+      "draft_n": 67,
+      "draft_n_accepted": 57
+    }
+  },
+  "trap": {
+    "text": "Classic: ball = 0.05, bat = 1.05.\n\nReply exactly one line.The ball costs $0.05",
+    "usage": {
+      "prompt_tokens": 71,
+      "completion_tokens": 34,
+      "total_tokens": 105,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      }
+    },
+    "timings": {
+      "cache_n": 0,
+      "prompt_n": 71,
+      "prompt_ms": 1758.9,
+      "prompt_per_token_ms": 24.773,
+      "prompt_per_second": 40.4,
+      "predicted_n": 34,
+      "predicted_ms": 675.2,
+      "predicted_per_token_ms": 19.859,
+      "predicted_per_second": 50.4,
+      "draft_n": 44,
+      "draft_n_accepted": 27
+    }
+  }
+}

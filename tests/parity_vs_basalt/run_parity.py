@@ -162,6 +162,33 @@ def extract_text(resp):
     return (m.get("reasoning_content") or "") + (m.get("content") or "")
 
 
+def tier_b_capture_basalt(args):
+    with open(os.path.join(HERE, "probes.json")) as f:
+        probes = json.load(f)["probes"]
+    only = set(args.only.split(",")) if args.only else None
+    out = {}
+    for probe in probes:
+        if only and probe["name"] not in only:
+            continue
+        if probe.get("vision"):
+            print(f"[skip] {probe['name']}: vision capture needs --vision payload generation; "
+                  f"use tier-b --vision against a live Basalt instead")
+            continue
+        payload = dict(probe["payload"], model="basalt-qwen4")
+        t0 = time.time()
+        r = post_json(args.basalt_url + "/v1/chat/completions", payload)
+        print(f"captured {probe['name']} in {time.time()-t0:.1f}s "
+              f"usage={r.get('usage')} timings_pps={(r.get('timings') or {}).get('predicted_per_second')}")
+        out[probe["name"]] = {"text": extract_text(r), "usage": r.get("usage"),
+                              "timings": r.get("timings")}
+    path = os.path.join(GOLDEN, "tierb_basalt.json")
+    os.makedirs(GOLDEN, exist_ok=True)
+    with open(path, "w") as f:
+        json.dump(out, f, indent=2)
+    print(f"golden -> {path}")
+    return 0
+
+
 def tier_b(args):
     with open(os.path.join(HERE, "probes.json")) as f:
         probes = json.load(f)["probes"]
@@ -292,6 +319,9 @@ def main():
     p.add_argument("--sm89-url", default="http://127.0.0.1:8092")
     p.add_argument("--vision", action="store_true")
     p.add_argument("--longctx", action="store_true")
+    p = sub.add_parser("tier-b-capture-basalt")
+    p.add_argument("--basalt-url", default="http://127.0.0.1:8090")
+    p.add_argument("--only", default=None, help="comma-separated probe names")
     p = sub.add_parser("speed")
     p.add_argument("--basalt-url", default="http://127.0.0.1:8090")
     p.add_argument("--sm89-bin", default=os.path.join(REPO, "build/test_model"))
@@ -299,6 +329,7 @@ def main():
     fn = {"tier-a-capture-basalt": tier_a_capture_basalt,
           "tier-a-sm89": tier_a_sm89,
           "tier-b": tier_b,
+          "tier-b-capture-basalt": tier_b_capture_basalt,
           "speed": speed}[args.cmd]
     sys.exit(fn(args))
 
