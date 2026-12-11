@@ -1,30 +1,33 @@
 # SM89 — Phase 1 build (CPU-only). CUDA arrives in Phase 3 (`make cuda`).
 CXX      ?= g++
-CXXFLAGS ?= -O2 -std=c++20 -Wall -Wextra -Iinclude
+CXXFLAGS ?= -O2 -std=c++20 -Wall -Wextra -pthread -Iinclude
 BUILD     := build
 
-SRCS := src/gguf.cpp src/dequant.cpp
-OBJS := $(SRCS:src/%.cpp=$(BUILD)/%.o)
+LIB_SRCS := $(filter-out src/main.cpp,$(wildcard src/*.cpp))
+OBJS := $(LIB_SRCS:src/%.cpp=$(BUILD)/%.o)
 
 all: $(BUILD)/sm89-inspect
 
 $(BUILD)/sm89-inspect: $(BUILD)/main.o $(OBJS)
 	$(CXX) $(CXXFLAGS) -o $@ $^
 
-$(BUILD)/main.o: src/main.cpp include/sm89/gguf.hpp include/sm89/dequant.hpp
+$(BUILD)/main.o: src/main.cpp $(wildcard include/sm89/*.hpp)
 	@mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-$(BUILD)/%.o: src/%.cpp include/sm89/gguf.hpp include/sm89/dequant.hpp
+$(BUILD)/%.o: src/%.cpp $(wildcard include/sm89/*.hpp)
 	@mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-$(BUILD)/sm89-test: tests/test_gguf.cpp $(OBJS) include/sm89/gguf.hpp include/sm89/dequant.hpp
+TEST_SRCS := $(wildcard tests/test_*.cpp)
+TEST_BINS := $(TEST_SRCS:tests/%.cpp=$(BUILD)/%)
+
+$(BUILD)/%: tests/%.cpp $(OBJS)
 	@mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -o $@ $< $(OBJS)
 
-test: $(BUILD)/sm89-test
-	./$(BUILD)/sm89-test
+test: $(TEST_BINS)
+	@for t in $(TEST_BINS); do ./$$t || exit 1; done
 
 clean:
 	rm -rf $(BUILD)

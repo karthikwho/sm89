@@ -1,0 +1,1080 @@
+// Minimal HTTP/1.1 inference server for SM89 (POSIX sockets + stdlib only).
+//
+//   GET  /health              -> {"status":"ok"}
+//   GET  /v1/models           -> OpenAI model list (id "sm89-qwen4")
+//   POST /v1/chat/completions -> OpenAI chat completions (stream + non-stream)
+//   POST /v1/messages         -> Anthropic Messages   (stream + non-stream)
+//
+// One request per connection (Connection: close); thread-per-connection, but
+// all model access is serialized behind a mutex (Model is single-sequence).
+// Binds 127.0.0.1 only.
+//
+// v1 limitations (deliberate):
+// - Chat template is hand-rolled for the common ChatML subset (leading
+//   system/developer merged, then user/assistant/tool turns, <think> opened
+//   for generation). Jinja features beyond roles (tools, vision counts,
+//   reasoning effort, ...) are ignored; image parts become the vision-pad
+//   placeholder token text and are NOT encoded.
+// - Sampling is always greedy (Model::generate). A numeric "temperature" is
+//   parsed and accepted but ignored in v1 (temperature > 0 still greedy).
+// - No auth, no keep-alive, no request pipelining. Chunked request bodies
+//   are decoded; streamed responses are close-delimited.
+
+#include "sm89/server.hpp"
+
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <signal.h>
+#include <sys/socket.h>
+#include <sys/types.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cerrno>
+#include <chrono>
+#include <cctype>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
+#include <map>
+#include <mutex>
+#include <random>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+namespace sm89 {
+namespace {
+
+constexpr const char* kModelId = "sm89-qwen4";
+constexpr size_t kMaxBodyBytes = 16u * 1024 * 1024;
+constexpr size_t kMaxHeaderBytes = 64u * 1024;
+constexpr int64_t kDefaultMaxNew = 1024;
+
+// ---------------------------------------------------------------- utilities
+
+std::string trim(const std::string& s) {
+    size_t a = 0, b = s.size();
+    while (a < b && std::isspace((unsigned char) s[a])) ++a;
+    while (b > a && std::isspace((unsigned char) s[b - 1])) --b;
+    return s.substr(a, b - a);
+}
+
+std::string to_lower(std::string s) {
+    for (char& c : s) c = (char) std::tolower((unsigned char) c);
+    return s;
+}
+
+bool starts_with(const std::string& s, const std::string& prefix) {
+    return s.size() >= prefix.size() && s.compare(0, prefix.size(), prefix) == 0;
+}
+
+std::string json_escape(const std::string& s) {
+    std::string out;
+    out.reserve(s.size() + 2);
+    out.push_back('"');
+    for (unsigned char c : s) {
+        switch (c) {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            case '\b': out += "\\b"; break;
+            case '\f': out += "\\f"; break;
+            default:
+                if (c < 0x20) {
+                    char buf[8];
+                    std::snprintf(buf, sizeof buf, "\\u%04x", c);
+                    out += buf;
+                } else {
+                    out.push_back((char) c);
+                }
+        }
+    }
+    out.push_back('"');
+    return out;
+}
+
+std::string random_id(const char* prefix) {
+    static std::atomic<uint64_t> counter{0};
+    static thread_local std::mt19937_64 rng(
+        std::random_device{}() ^ (uint64_t) std::chrono::steady_clock::now().time_since_epoch().count() ^
+        ((uint64_t) std::hash<std::thread::id>{}(std::this_thread::get_id()) << 32));
+    uint64_t a = rng();
+    uint64_t b = counter.fetch_add(1);
+    char buf[96];
+    std::snprintf(buf, sizeof buf, "%s%016llx%08llx", prefix, (unsigned long long) a,
+                  (unsigned long long) (b & 0xffffffffull));
+    return buf;
+}
+
+int64_t now_seconds() {
+    return (int64_t) std::chrono::duration_cast<std::chrono::seconds>(
+               std::chrono::system_clock::now().time_since_epoch())
+        .count();
+}
+
+// ------------------------------------------------------------------- JSON
+
+struct Json {
+    enum class Type { Null, Bool, Num, Str, Arr, Obj };
+    Type type = Type::Null;
+    bool boolean = false;
+    double num = 0.0;
+    std::string str;
+    std::vector<Json> arr;
+    std::vector<std::pair<std::string, Json>> obj;
+
+    const Json* find(const char* key) const {
+        if (type != Type::Obj) return nullptr;
+        for (const auto& kv : obj) {
+            if (kv.first == key) return &kv.second;
+        }
+        return nullptr;
+    }
+    bool is_obj() const { return type == Type::Obj; }
+    bool is_arr() const { return type == Type::Arr; }
+    bool is_str() const { return type == Type::Str; }
+    bool is_num() const { return type == Type::Num; }
+    bool is_bool() const { return type == Type::Bool; }
+};
+
+void append_utf8(std::string& out, uint32_t cp) {
+    if (cp < 0x80) {
+        out.push_back((char) cp);
+    } else if (cp < 0x800) {
+        out.push_back((char) (0xC0 | (cp >> 6)));
+        out.push_back((char) (0x80 | (cp & 0x3F)));
+    } else if (cp < 0x10000) {
+        out.push_back((char) (0xE0 | (cp >> 12)));
+        out.push_back((char) (0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back((char) (0x80 | (cp & 0x3F)));
+    } else {
+        out.push_back((char) (0xF0 | (cp >> 18)));
+        out.push_back((char) (0x80 | ((cp >> 12) & 0x3F)));
+        out.push_back((char) (0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back((char) (0x80 | (cp & 0x3F)));
+    }
+}
+
+class JsonParser {
+  public:
+    explicit JsonParser(const std::string& text) : p_(text.data()), end_(text.data() + text.size()) {}
+
+    bool parse(Json& out) {
+        if (!parse_value(out, 0)) return false;
+        skip_ws();
+        return p_ == end_;
+    }
+
+  private:
+    const char* p_;
+    const char* end_;
+
+    void skip_ws() {
+        while (p_ < end_ && (*p_ == ' ' || *p_ == '\t' || *p_ == '\n' || *p_ == '\r')) ++p_;
+    }
+
+    bool parse_value(Json& out, int depth) {
+        if (depth > 100) return false;
+        skip_ws();
+        if (p_ >= end_) return false;
+        switch (*p_) {
+            case '{': return parse_obj(out, depth);
+            case '[': return parse_arr(out, depth);
+            case '"': {
+                std::string s;
+                if (!parse_string(s)) return false;
+                out.type = Json::Type::Str;
+                out.str = std::move(s);
+                return true;
+            }
+            case 't': return parse_literal("true", Json::Type::Bool, true, out);
+            case 'f': return parse_literal("false", Json::Type::Bool, false, out);
+            case 'n': return parse_literal("null", Json::Type::Null, false, out);
+            default: return parse_number(out);
+        }
+    }
+
+    bool parse_literal(const char* word, Json::Type type, bool value, Json& out) {
+        size_t n = std::strlen(word);
+        if ((size_t) (end_ - p_) < n || std::strncmp(p_, word, n) != 0) return false;
+        p_ += n;
+        out.type = type;
+        out.boolean = value;
+        return true;
+    }
+
+    bool parse_number(Json& out) {
+        const char* start = p_;
+        if (p_ < end_ && *p_ == '-') ++p_;
+        bool any = false;
+        while (p_ < end_ && (std::isdigit((unsigned char) *p_) || *p_ == '.' || *p_ == 'e' ||
+                             *p_ == 'E' || *p_ == '+' || *p_ == '-')) {
+            ++p_;
+            any = true;
+        }
+        if (!any) return false;
+        std::string tok(start, p_);
+        char* tail = nullptr;
+        double v = std::strtod(tok.c_str(), &tail);
+        if (tail == tok.c_str() || *tail != '\0') return false;
+        out.type = Json::Type::Num;
+        out.num = v;
+        return true;
+    }
+
+    bool parse_hex4(uint32_t& cp) {
+        if (end_ - p_ < 4) return false;
+        cp = 0;
+        for (int i = 0; i < 4; ++i) {
+            char c = *p_++;
+            cp <<= 4;
+            if (c >= '0' && c <= '9') cp |= (uint32_t) (c - '0');
+            else if (c >= 'a' && c <= 'f') cp |= (uint32_t) (c - 'a' + 10);
+            else if (c >= 'A' && c <= 'F') cp |= (uint32_t) (c - 'A' + 10);
+            else return false;
+        }
+        return true;
+    }
+
+    bool parse_string(std::string& out) {
+        if (p_ >= end_ || *p_ != '"') return false;
+        ++p_;
+        while (true) {
+            if (p_ >= end_) return false;
+            unsigned char c = (unsigned char) *p_++;
+            if (c == '"') return true;
+            if (c < 0x20) return false;
+            if (c != '\\') {
+                out.push_back((char) c);
+                continue;
+            }
+            if (p_ >= end_) return false;
+            char e = *p_++;
+            switch (e) {
+                case '"': out.push_back('"'); break;
+                case '\\': out.push_back('\\'); break;
+                case '/': out.push_back('/'); break;
+                case 'b': out.push_back('\b'); break;
+                case 'f': out.push_back('\f'); break;
+                case 'n': out.push_back('\n'); break;
+                case 'r': out.push_back('\r'); break;
+                case 't': out.push_back('\t'); break;
+                case 'u': {
+                    uint32_t cp = 0;
+                    if (!parse_hex4(cp)) return false;
+                    if (cp >= 0xD800 && cp <= 0xDBFF && end_ - p_ >= 2 && p_[0] == '\\' && p_[1] == 'u') {
+                        const char* save = p_;
+                        p_ += 2;
+                        uint32_t lo = 0;
+                        if (parse_hex4(lo) && lo >= 0xDC00 && lo <= 0xDFFF) {
+                            cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                        } else {
+                            p_ = save;
+                            cp = 0xFFFD;
+                        }
+                    } else if (cp >= 0xD800 && cp <= 0xDFFF) {
+                        cp = 0xFFFD;  // lone surrogate: tolerate as replacement char
+                    }
+                    append_utf8(out, cp);
+                    break;
+                }
+                default: return false;
+            }
+        }
+    }
+
+    bool parse_arr(Json& out, int depth) {
+        ++p_;  // '['
+        out.type = Json::Type::Arr;
+        skip_ws();
+        if (p_ < end_ && *p_ == ']') {
+            ++p_;
+            return true;
+        }
+        while (true) {
+            Json v;
+            if (!parse_value(v, depth + 1)) return false;
+            out.arr.push_back(std::move(v));
+            skip_ws();
+            if (p_ >= end_) return false;
+            if (*p_ == ']') {
+                ++p_;
+                return true;
+            }
+            if (*p_ != ',') return false;
+            ++p_;
+        }
+    }
+
+    bool parse_obj(Json& out, int depth) {
+        ++p_;  // '{'
+        out.type = Json::Type::Obj;
+        skip_ws();
+        if (p_ < end_ && *p_ == '}') {
+            ++p_;
+            return true;
+        }
+        while (true) {
+            skip_ws();
+            std::string key;
+            if (!parse_string(key)) return false;
+            skip_ws();
+            if (p_ >= end_ || *p_ != ':') return false;
+            ++p_;
+            Json v;
+            if (!parse_value(v, depth + 1)) return false;
+            out.obj.emplace_back(std::move(key), std::move(v));
+            skip_ws();
+            if (p_ >= end_) return false;
+            if (*p_ == '}') {
+                ++p_;
+                return true;
+            }
+            if (*p_ != ',') return false;
+            ++p_;
+        }
+    }
+};
+
+bool parse_json(const std::string& text, Json& out) { return JsonParser(text).parse(out); }
+
+// ------------------------------------------------------------------ HTTP io
+
+struct ConnReader {
+    explicit ConnReader(int fd_) : fd(fd_) {}
+    int fd;
+    std::string buf;
+    size_t pos = 0;
+
+    bool fill() {
+        char tmp[8192];
+        ssize_t n;
+        do {
+            n = ::recv(fd, tmp, sizeof tmp, 0);
+        } while (n < 0 && errno == EINTR);
+        if (n <= 0) return false;
+        if (pos > 0) {
+            buf.erase(0, pos);
+            pos = 0;
+        }
+        buf.append(tmp, (size_t) n);
+        return true;
+    }
+
+    // Reads one line without the trailing CRLF/LF. False on EOF/error/overflow.
+    bool read_line(std::string& out, size_t limit = 16384) {
+        out.clear();
+        while (true) {
+            size_t nl = buf.find('\n', pos);
+            if (nl != std::string::npos) {
+                size_t len = nl - pos;
+                if (len > 0 && buf[pos + len - 1] == '\r') --len;
+                out = buf.substr(pos, len);
+                pos = nl + 1;
+                return out.size() <= limit;
+            }
+            if (buf.size() - pos > limit) return false;
+            if (!fill()) return false;
+        }
+    }
+
+    bool read_exact(size_t n, std::string& out) {
+        out.clear();
+        out.reserve(n);
+        while (out.size() < n) {
+            size_t avail = buf.size() - pos;
+            if (avail == 0) {
+                if (!fill()) return false;
+                continue;
+            }
+            size_t take = std::min(avail, n - out.size());
+            out.append(buf.data() + pos, take);
+            pos += take;
+        }
+        return true;
+    }
+};
+
+bool send_all(int fd, const std::string& data) {
+    size_t sent = 0;
+    while (sent < data.size()) {
+        ssize_t n = ::send(fd, data.data() + sent, data.size() - sent, MSG_NOSIGNAL);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (n == 0) return false;
+        sent += (size_t) n;
+    }
+    return true;
+}
+
+const char* reason_phrase(int code) {
+    switch (code) {
+        case 200: return "OK";
+        case 400: return "Bad Request";
+        case 404: return "Not Found";
+        case 405: return "Method Not Allowed";
+        case 411: return "Length Required";
+        case 413: return "Payload Too Large";
+        case 500: return "Internal Server Error";
+        default: return "Error";
+    }
+}
+
+std::string error_body(const std::string& message, const std::string& type, int code) {
+    return "{\"error\":{\"message\":" + json_escape(message) +
+           ",\"type\":" + json_escape(type) + ",\"code\":" + std::to_string(code) + "}}";
+}
+
+bool send_json(int fd, int code, const std::string& body) {
+    std::string head = "HTTP/1.1 " + std::to_string(code) + " " + reason_phrase(code) +
+                       "\r\nContent-Type: application/json\r\nContent-Length: " +
+                       std::to_string(body.size()) +
+                       "\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\n"
+                       "Connection: close\r\n\r\n";
+    return send_all(fd, head) && send_all(fd, body);
+}
+
+bool send_error(int fd, int code, const std::string& message, const std::string& type = "invalid_request_error") {
+    return send_json(fd, code, error_body(message, type, code));
+}
+
+bool send_sse_headers(int fd) {
+    const std::string head =
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n"
+        "Access-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n";
+    return send_all(fd, head);
+}
+
+bool send_sse(int fd, const std::string& event, const std::string& data) {
+    std::string out;
+    if (!event.empty()) out += "event: " + event + "\r\n";
+    out += "data: " + data + "\r\n\r\n";
+    return send_all(fd, out);
+}
+
+struct Request {
+    std::string method;
+    std::string path;  // query string stripped
+    std::map<std::string, std::string> headers;  // lower-cased names
+    std::string body;
+};
+
+// Returns: 1 ok, 0 client went away / unreadable, -1 malformed, -2 too large.
+int read_request(int fd, Request& req) {
+    ConnReader r{fd};
+    std::string line;
+    if (!r.read_line(line)) return 0;
+
+    // Request line: METHOD SP TARGET SP VERSION
+    size_t s1 = line.find(' ');
+    size_t s2 = (s1 == std::string::npos) ? std::string::npos : line.find(' ', s1 + 1);
+    if (s1 == std::string::npos || s2 == std::string::npos) return -1;
+    req.method = line.substr(0, s1);
+    std::string target = line.substr(s1 + 1, s2 - s1 - 1);
+    std::string version = trim(line.substr(s2 + 1));
+    if (!starts_with(version, "HTTP/")) return -1;
+    size_t q = target.find('?');
+    req.path = (q == std::string::npos) ? target : target.substr(0, q);
+    if (req.path.empty()) req.path = "/";
+
+    size_t header_bytes = line.size();
+    while (true) {
+        if (!r.read_line(line)) return 0;
+        header_bytes += line.size() + 2;
+        if (header_bytes > kMaxHeaderBytes) return -2;
+        if (line.empty()) break;
+        size_t colon = line.find(':');
+        if (colon == std::string::npos) continue;  // tolerate junk header lines
+        req.headers[to_lower(trim(line.substr(0, colon)))] = trim(line.substr(colon + 1));
+    }
+
+    auto expect = req.headers.find("expect");
+    if (expect != req.headers.end() && to_lower(expect->second).find("100-continue") != std::string::npos) {
+        send_all(fd, "HTTP/1.1 100 Continue\r\n\r\n");
+    }
+
+    auto te = req.headers.find("transfer-encoding");
+    if (te != req.headers.end() && to_lower(te->second).find("chunked") != std::string::npos) {
+        while (true) {
+            std::string size_line;
+            if (!r.read_line(size_line)) return 0;
+            size_t semi = size_line.find(';');
+            if (semi != std::string::npos) size_line = size_line.substr(0, semi);
+            char* tail = nullptr;
+            long chunk = std::strtol(trim(size_line).c_str(), &tail, 16);
+            if (tail == nullptr || *tail != '\0' || chunk < 0) return -1;
+            if (chunk == 0) {
+                std::string trailer;
+                do {
+                    if (!r.read_line(trailer)) return 0;
+                } while (!trailer.empty());
+                break;
+            }
+            if (req.body.size() + (size_t) chunk > kMaxBodyBytes) return -2;
+            std::string piece;
+            if (!r.read_exact((size_t) chunk, piece)) return 0;
+            req.body += piece;
+            std::string crlf;
+            if (!r.read_line(crlf)) return 0;  // consume trailing CRLF of the chunk
+        }
+        return 1;
+    }
+
+    auto cl = req.headers.find("content-length");
+    if (cl == req.headers.end()) return 1;  // no body
+    char* tail = nullptr;
+    long long len = std::strtoll(cl->second.c_str(), &tail, 10);
+    if (tail == cl->second.c_str() || len < 0) return -1;
+    if ((uint64_t) len > kMaxBodyBytes) return -2;
+    if (len > 0 && !r.read_exact((size_t) len, req.body)) return 0;
+    return 1;
+}
+
+// ------------------------------------------------------------ prompt shaping
+
+struct ChatMsg {
+    std::string role;     // system | user | assistant | tool
+    std::string content;  // plain text
+};
+
+// Extracts plain text from an OpenAI/Anthropic `content` value: a string, or
+// an array of parts ({type:"text",text}, image parts -> vision placeholder,
+// Anthropic tool_result blocks -> their nested content, thinking blocks are
+// dropped in v1). Returns false on a shape we cannot handle.
+bool content_to_text(const Json& content, std::string& out) {
+    out.clear();
+    if (content.type == Json::Type::Null) return true;
+    if (content.is_str()) {
+        out = content.str;
+        return true;
+    }
+    if (!content.is_arr()) return false;
+    for (const Json& part : content.arr) {
+        if (part.is_str()) {
+            out += part.str;
+            continue;
+        }
+        if (!part.is_obj()) continue;
+        const Json* type = part.find("type");
+        std::string t = (type && type->is_str()) ? type->str : "";
+        if (t == "text" || t == "input_text" || t.empty()) {
+            if (const Json* text = part.find("text"); text && text->is_str()) out += text->str;
+        } else if (t == "image" || t == "image_url" || t == "input_image" ||
+                   part.find("image_url") != nullptr || part.find("image") != nullptr) {
+            out += "<|vision_start|><|image_pad|><|vision_end|>";
+        } else if (t == "tool_result") {
+            std::string inner;
+            if (const Json* inner_content = part.find("content")) {
+                if (!content_to_text(*inner_content, inner)) return false;
+            }
+            out += inner;
+        }
+        // thinking blocks and anything else: ignored in v1.
+    }
+    return true;
+}
+
+// Hand-rolled ChatML for the common subset of the model's chat template:
+// leading system/developer messages are merged into one system turn, each
+// remaining turn is "<|im_start|>role\ncontent<|im_end|>\n" (content
+// trimmed, assistant turns carry the template's empty <think> block, tool
+// turns become a user turn wrapping <tool_response>), and generation opens
+// with "<|im_start|>assistant\n<think>\n".
+std::string render_chat_prompt(const std::vector<ChatMsg>& msgs) {
+    std::string out;
+    size_t i = 0;
+    std::string merged_system;
+    while (i < msgs.size() && (msgs[i].role == "system" || msgs[i].role == "developer")) {
+        std::string c = trim(msgs[i].content);
+        if (!c.empty()) {
+            if (!merged_system.empty()) merged_system += "\n";
+            merged_system += c;
+        }
+        ++i;
+    }
+    if (!merged_system.empty()) {
+        out += "<|im_start|>system\n" + merged_system + "<|im_end|>\n";
+    }
+    for (; i < msgs.size(); ++i) {
+        const std::string content = trim(msgs[i].content);
+        if (msgs[i].role == "assistant") {
+            out += "<|im_start|>assistant\n<think>\n\n</think>\n\n" + content + "<|im_end|>\n";
+        } else if (msgs[i].role == "tool") {
+            out += "<|im_start|>user\n<tool_response>\n" + content + "\n</tool_response><|im_end|>\n";
+        } else if (msgs[i].role == "system" || msgs[i].role == "developer") {
+            out += "<|im_start|>system\n" + content + "<|im_end|>\n";
+        } else {  // user (validated earlier)
+            out += "<|im_start|>user\n" + content + "<|im_end|>\n";
+        }
+    }
+    out += "<|im_start|>assistant\n<think>\n";
+    return out;
+}
+
+bool parse_messages(const Json& arr, std::vector<ChatMsg>& msgs, std::string& error) {
+    for (const Json& m : arr.arr) {
+        if (!m.is_obj()) {
+            error = "messages entries must be objects";
+            return false;
+        }
+        const Json* role = m.find("role");
+        if (!role || !role->is_str()) {
+            error = "messages entries need a string role";
+            return false;
+        }
+        std::string r = role->str;
+        if (r != "system" && r != "developer" && r != "user" && r != "assistant" && r != "tool") {
+            error = "unsupported role: " + r;
+            return false;
+        }
+        const Json* content = m.find("content");
+        ChatMsg msg;
+        msg.role = r;
+        if (content && !content_to_text(*content, msg.content)) {
+            error = "unsupported content shape for role " + r;
+            return false;
+        }
+        msgs.push_back(std::move(msg));
+    }
+    return true;
+}
+
+// --------------------------------------------------------------- generation
+
+struct ServerCtx {
+    Model& model;
+    const Tokenizer& tok;
+    std::mutex& gen_mutex;
+};
+
+bool is_stop_id(const ServerCtx& ctx, uint32_t id) {
+    const ModelConfig& cfg = ctx.model.config();
+    return id == cfg.eos_id || id == cfg.pad_id || id == ctx.tok.eos_id() || id == ctx.tok.pad_id();
+}
+
+// Removes EOS/PAD ids (generate() may or may not include the stopping id).
+std::vector<uint32_t> filter_ids(const ServerCtx& ctx, const std::vector<uint32_t>& ids) {
+    std::vector<uint32_t> out;
+    out.reserve(ids.size());
+    for (uint32_t id : ids) {
+        if (!is_stop_id(ctx, id)) out.push_back(id);
+    }
+    return out;
+}
+
+std::string decode_ids(const ServerCtx& ctx, const std::vector<uint32_t>& ids) {
+    return ctx.tok.decode(filter_ids(ctx, ids));
+}
+
+// One token's display text for streaming; "" for tokens that must not be sent
+// (EOS/PAD, or control specials that decode to their literal markup).
+std::string decode_one(const ServerCtx& ctx, uint32_t id) {
+    if (is_stop_id(ctx, id)) return "";
+    std::string piece = ctx.tok.decode({id});
+    if (piece == "<|im_end|>" || piece == "<|endoftext|>") return "";
+    return piece;
+}
+
+struct GenOutcome {
+    std::vector<uint32_t> ids;  // raw, as generate() returned them
+    std::string finish_reason;  // "stop" | "length"
+};
+
+GenOutcome finish_of(const std::vector<uint32_t>& raw_ids, int max_new) {
+    GenOutcome o;
+    o.ids = raw_ids;
+    // generate() stops early only at EOS, so fewer than max_new means stop.
+    o.finish_reason = ((int64_t) raw_ids.size() < (int64_t) max_new) ? "stop" : "length";
+    return o;
+}
+
+// Validates/clamps max_new against the configured context. Returns the
+// effective max_new, or -1 after sending a 400.
+int64_t clamp_max_new(ServerCtx& ctx, int fd, const std::vector<uint32_t>& prompt_ids, int64_t want) {
+    const int64_t ctx_len = ctx.model.config().context_length;
+    if (ctx_len > 0) {
+        if ((int64_t) prompt_ids.size() >= ctx_len) {
+            send_error(fd, 400, "prompt exceeds the model context length");
+            return -1;
+        }
+        int64_t room = ctx_len - (int64_t) prompt_ids.size();
+        if (want > room) want = room;
+    }
+    if (want < 0) want = 0;
+    return want;
+}
+
+int64_t requested_max_new(const Json& body, int64_t dflt) {
+    if (const Json* v = body.find("max_tokens"); v && v->is_num()) return (int64_t) v->num;
+    if (const Json* v = body.find("max_completion_tokens"); v && v->is_num()) return (int64_t) v->num;
+    return dflt;
+}
+
+bool requested_stream(const Json& body) {
+    const Json* v = body.find("stream");
+    return v && v->is_bool() && v->boolean;
+}
+
+// ------------------------------------------------------------------- routes
+
+void handle_models(ServerCtx& ctx, int fd) {
+    const int64_t ctx_len = ctx.model.config().context_length;
+    std::string body = "{\"object\":\"list\",\"data\":[{\"id\":\"" + std::string(kModelId) +
+                       "\",\"object\":\"model\",\"created\":" + std::to_string(now_seconds()) +
+                       ",\"owned_by\":\"sm89\"";
+    if (ctx_len > 0) body += ",\"context_length\":" + std::to_string(ctx_len);
+    body += "}]}";
+    send_json(fd, 200, body);
+}
+
+void openai_nonstream(int fd, const ServerCtx& ctx, const std::string& id, int64_t created,
+                      const GenOutcome& outcome, size_t prompt_tokens) {
+    std::string text = decode_ids(ctx, outcome.ids);
+    size_t completion_tokens = filter_ids(ctx, outcome.ids).size();
+    std::string body = "{\"id\":" + json_escape(id) +
+                       ",\"object\":\"chat.completion\",\"created\":" + std::to_string(created) +
+                       ",\"model\":\"" + kModelId + "\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":" +
+                       json_escape(text) + "},\"finish_reason\":" + json_escape(outcome.finish_reason) +
+                       "}],\"usage\":{\"prompt_tokens\":" + std::to_string(prompt_tokens) +
+                       ",\"completion_tokens\":" + std::to_string(completion_tokens) +
+                       ",\"total_tokens\":" + std::to_string(prompt_tokens + completion_tokens) + "}}";
+    send_json(fd, 200, body);
+}
+
+void anthropic_nonstream(int fd, const ServerCtx& ctx, const std::string& id, const GenOutcome& outcome,
+                         size_t prompt_tokens) {
+    std::string text = decode_ids(ctx, outcome.ids);
+    size_t completion_tokens = filter_ids(ctx, outcome.ids).size();
+    std::string stop = outcome.finish_reason == "stop" ? "end_turn" : "max_tokens";
+    std::string body = "{\"id\":" + json_escape(id) +
+                       ",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"" + kModelId +
+                       "\",\"content\":[{\"type\":\"text\",\"text\":" + json_escape(text) +
+                       "}],\"stop_reason\":" + json_escape(stop) +
+                       ",\"stop_sequence\":null,\"usage\":{\"input_tokens\":" + std::to_string(prompt_tokens) +
+                       ",\"output_tokens\":" + std::to_string(completion_tokens) + "}}";
+    send_json(fd, 200, body);
+}
+
+// Runs generation under the model mutex. When `on_piece` is set it is called
+// with each token's decoded piece as produced (streaming); returning false
+// from a send just stops further sends, generation runs to its end.
+GenOutcome run_generation(ServerCtx& ctx, const std::vector<uint32_t>& prompt_ids, int max_new,
+                          const std::function<void(const std::string&)>& on_piece) {
+    std::vector<uint32_t> ids;
+    {
+        std::lock_guard<std::mutex> lock(ctx.gen_mutex);
+        if (on_piece) {
+            ids = ctx.model.generate(prompt_ids, max_new, [&ctx, &on_piece](uint32_t id) {
+                std::string piece = decode_one(ctx, id);
+                if (!piece.empty()) on_piece(piece);
+            });
+        } else {
+            ids = ctx.model.generate(prompt_ids, max_new);
+        }
+    }
+    return finish_of(ids, max_new);
+}
+
+void handle_chat_completions(ServerCtx& ctx, int fd, const std::string& body_text, bool& headers_sent) {
+    Json body;
+    if (!parse_json(body_text, body) || !body.is_obj()) {
+        send_error(fd, 400, "malformed JSON body");
+        return;
+    }
+    const Json* messages = body.find("messages");
+    if (!messages || !messages->is_arr() || messages->arr.empty()) {
+        send_error(fd, 400, "messages must be a non-empty array");
+        return;
+    }
+    std::vector<ChatMsg> msgs;
+    std::string error;
+    if (!parse_messages(*messages, msgs, error)) {
+        send_error(fd, 400, error);
+        return;
+    }
+    // v1: greedy only. temperature is accepted (any numeric value) and ignored.
+    const bool stream = requested_stream(body);
+    int64_t want = requested_max_new(body, kDefaultMaxNew);
+    if (want < 0) {
+        send_error(fd, 400, "max_tokens must not be negative");
+        return;
+    }
+    const std::string prompt_text = render_chat_prompt(msgs);
+    const std::vector<uint32_t> prompt_ids = ctx.tok.encode(prompt_text);
+    const int64_t max_new64 = clamp_max_new(ctx, fd, prompt_ids, want);
+    if (max_new64 < 0) return;
+    const int max_new = (int) std::min<int64_t>(max_new64, 1 << 30);
+
+    const std::string id = random_id("chatcmpl-");
+    const int64_t created = now_seconds();
+    const size_t prompt_tokens = prompt_ids.size();
+
+    auto chunk = [&id, created](const std::string& delta_json, const char* finish) {
+        return "{\"id\":" + json_escape(id) +
+               ",\"object\":\"chat.completion.chunk\",\"created\":" + std::to_string(created) +
+               ",\"model\":\"" + kModelId +
+               "\",\"choices\":[{\"index\":0,\"delta\":" + delta_json + ",\"finish_reason\":" +
+               (finish ? json_escape(finish) : std::string("null")) + "}]}";
+    };
+
+    if (!stream) {
+        GenOutcome outcome;
+        {
+            std::lock_guard<std::mutex> lock(ctx.gen_mutex);
+            outcome = finish_of(ctx.model.generate(prompt_ids, max_new), max_new);
+        }
+        headers_sent = true;
+        openai_nonstream(fd, ctx, id, created, outcome, prompt_tokens);
+        return;
+    }
+
+    if (!send_sse_headers(fd)) return;
+    headers_sent = true;
+    bool alive = send_sse(fd, "", chunk("{\"role\":\"assistant\",\"content\":\"\"}", nullptr));
+    GenOutcome outcome = run_generation(ctx, prompt_ids, max_new, [&fd, &alive, &chunk](const std::string& piece) {
+        if (!alive) return;
+        alive = send_sse(fd, "", chunk("{\"content\":" + json_escape(piece) + "}", nullptr));
+    });
+    if (alive) {
+        size_t completion_tokens = filter_ids(ctx, outcome.ids).size();
+        std::string last =
+            "{\"id\":" + json_escape(id) +
+            ",\"object\":\"chat.completion.chunk\",\"created\":" + std::to_string(created) +
+            ",\"model\":\"" + kModelId +
+            "\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":" + json_escape(outcome.finish_reason) +
+            "}],\"usage\":{\"prompt_tokens\":" + std::to_string(prompt_tokens) +
+            ",\"completion_tokens\":" + std::to_string(completion_tokens) +
+            ",\"total_tokens\":" + std::to_string(prompt_tokens + completion_tokens) + "}}";
+        alive = send_sse(fd, "", last);
+    }
+    if (alive) send_sse(fd, "", "[DONE]");
+}
+
+void handle_messages(ServerCtx& ctx, int fd, const std::string& body_text, bool& headers_sent) {
+    Json body;
+    if (!parse_json(body_text, body) || !body.is_obj()) {
+        send_error(fd, 400, "malformed JSON body");
+        return;
+    }
+    const Json* messages = body.find("messages");
+    if (!messages || !messages->is_arr() || messages->arr.empty()) {
+        send_error(fd, 400, "messages must be a non-empty array");
+        return;
+    }
+    std::vector<ChatMsg> msgs;
+    // Anthropic carries the system prompt outside messages.
+    if (const Json* system = body.find("system")) {
+        std::string text;
+        if (!content_to_text(*system, text)) {
+            send_error(fd, 400, "unsupported system content shape");
+            return;
+        }
+        if (!trim(text).empty()) msgs.push_back(ChatMsg{"system", text});
+    }
+    std::string error;
+    std::vector<ChatMsg> rest;
+    if (!parse_messages(*messages, rest, error)) {
+        send_error(fd, 400, error);
+        return;
+    }
+    for (auto& m : rest) {
+        if (m.role == "system" || m.role == "developer") {
+            send_error(fd, 400, "use the top-level system field, not a system message");
+            return;
+        }
+        if (m.role == "tool") m.role = "user";
+        msgs.push_back(std::move(m));
+    }
+    const bool stream = requested_stream(body);
+    int64_t want = requested_max_new(body, kDefaultMaxNew);
+    if (want < 0) {
+        send_error(fd, 400, "max_tokens must not be negative");
+        return;
+    }
+    const std::vector<uint32_t> prompt_ids = ctx.tok.encode(render_chat_prompt(msgs));
+    const int64_t max_new64 = clamp_max_new(ctx, fd, prompt_ids, want);
+    if (max_new64 < 0) return;
+    const int max_new = (int) std::min<int64_t>(max_new64, 1 << 30);
+
+    const std::string id = random_id("msg_");
+    const size_t prompt_tokens = prompt_ids.size();
+
+    auto message_start = [&id, prompt_tokens]() {
+        return "{\"type\":\"message_start\",\"message\":{\"id\":" + json_escape(id) +
+               ",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"" + kModelId +
+               "\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,"
+               "\"usage\":{\"input_tokens\":" +
+               std::to_string(prompt_tokens) + ",\"output_tokens\":0}}}";
+    };
+
+    if (!stream) {
+        GenOutcome outcome;
+        {
+            std::lock_guard<std::mutex> lock(ctx.gen_mutex);
+            outcome = finish_of(ctx.model.generate(prompt_ids, max_new), max_new);
+        }
+        headers_sent = true;
+        anthropic_nonstream(fd, ctx, id, outcome, prompt_tokens);
+        return;
+    }
+
+    if (!send_sse_headers(fd)) return;
+    headers_sent = true;
+    bool alive = send_sse(fd, "message_start", message_start());
+    alive = alive && send_sse(fd, "ping", "{\"type\":\"ping\"}");
+    alive = alive && send_sse(fd, "content_block_start",
+                              "{\"type\":\"content_block_start\",\"index\":0,"
+                              "\"content_block\":{\"type\":\"text\",\"text\":\"\"}}");
+    GenOutcome outcome = run_generation(ctx, prompt_ids, max_new, [&fd, &alive](const std::string& piece) {
+        if (!alive) return;
+        alive = send_sse(fd, "content_block_delta",
+                         "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":" +
+                             json_escape(piece) + "}}");
+    });
+    if (alive) {
+        alive = send_sse(fd, "content_block_stop", "{\"type\":\"content_block_stop\",\"index\":0}");
+    }
+    if (alive) {
+        const std::string stop = outcome.finish_reason == "stop" ? "end_turn" : "max_tokens";
+        size_t completion_tokens = filter_ids(ctx, outcome.ids).size();
+        std::string delta = "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":" + json_escape(stop) +
+                            ",\"stop_sequence\":null},\"usage\":{\"input_tokens\":" +
+                            std::to_string(prompt_tokens) + ",\"output_tokens\":" +
+                            std::to_string(completion_tokens) + "}}";
+        alive = send_sse(fd, "message_delta", delta);
+    }
+    if (alive) send_sse(fd, "message_stop", "{\"type\":\"message_stop\"}");
+}
+
+std::string normalize_path(std::string path) {
+    while (path.size() > 1 && path.back() == '/') path.pop_back();
+    return path;
+}
+
+void handle_connection(ServerCtx& ctx, int fd) {
+    bool headers_sent = false;
+    try {
+        Request req;
+        int rc = read_request(fd, req);
+        if (rc == 0) return;  // client went away
+        if (rc == -2) {
+            send_error(fd, 413, "request body too large", "invalid_request_error");
+            return;
+        }
+        if (rc < 0) {
+            send_error(fd, 400, "malformed HTTP request");
+            return;
+        }
+        const std::string path = normalize_path(req.path);
+
+        if (req.method == "OPTIONS") {
+            send_all(fd,
+                     "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\n"
+                     "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+                     "Access-Control-Allow-Headers: Content-Type, Authorization, Anthropic-Version, X-Api-Key\r\n"
+                     "Content-Length: 0\r\nConnection: close\r\n\r\n");
+            return;
+        }
+
+        if (path == "/health") {
+            if (req.method != "GET") {
+                send_error(fd, 405, "method not allowed", "invalid_request_error");
+                return;
+            }
+            headers_sent = true;
+            send_json(fd, 200, "{\"status\":\"ok\"}");
+        } else if (path == "/v1/models") {
+            if (req.method != "GET") {
+                send_error(fd, 405, "method not allowed", "invalid_request_error");
+                return;
+            }
+            headers_sent = true;
+            handle_models(ctx, fd);
+        } else if (path == "/v1/chat/completions") {
+            if (req.method != "POST") {
+                send_error(fd, 405, "method not allowed", "invalid_request_error");
+                return;
+            }
+            handle_chat_completions(ctx, fd, req.body, headers_sent);
+        } else if (path == "/v1/messages") {
+            if (req.method != "POST") {
+                send_error(fd, 405, "method not allowed", "invalid_request_error");
+                return;
+            }
+            handle_messages(ctx, fd, req.body, headers_sent);
+        } else {
+            send_error(fd, 404, "not found: " + req.method + " " + path, "not_found_error");
+        }
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "sm89 server: request failed: %s\n", e.what());
+        if (!headers_sent) send_error(fd, 500, "internal server error", "server_error");
+    } catch (...) {
+        if (!headers_sent) send_error(fd, 500, "internal server error", "server_error");
+    }
+}
+
+}  // namespace
+
+int run_server(Model& model, const Tokenizer& tok, int port) {
+    ::signal(SIGPIPE, SIG_IGN);
+
+    int listener = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (listener < 0) {
+        std::fprintf(stderr, "sm89 server: socket: %s\n", std::strerror(errno));
+        return 1;
+    }
+    int reuse = 1;
+    ::setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof reuse);
+
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons((uint16_t) port);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);  // 127.0.0.1 only (v1)
+    if (::bind(listener, (sockaddr*) &addr, sizeof addr) < 0) {
+        std::fprintf(stderr, "sm89 server: bind 127.0.0.1:%d: %s\n", port, std::strerror(errno));
+        ::close(listener);
+        return 1;
+    }
+    if (::listen(listener, 16) < 0) {
+        std::fprintf(stderr, "sm89 server: listen: %s\n", std::strerror(errno));
+        ::close(listener);
+        return 1;
+    }
+    std::fprintf(stderr, "sm89 server: listening on http://127.0.0.1:%d/v1 (model %s)\n", port, kModelId);
+    std::fflush(stderr);
+
+    std::mutex gen_mutex;
+    ServerCtx ctx{model, tok, gen_mutex};
+
+    while (true) {
+        int fd = ::accept(listener, nullptr, nullptr);
+        if (fd < 0) {
+            if (errno == EINTR) continue;
+            std::fprintf(stderr, "sm89 server: accept: %s\n", std::strerror(errno));
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            continue;
+        }
+        timeval tv{};
+        tv.tv_sec = 120;
+        ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+        tv.tv_sec = 600;
+        ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+
+        std::thread([fd, &ctx]() mutable {
+            handle_connection(ctx, fd);
+            ::shutdown(fd, SHUT_RDWR);
+            ::close(fd);
+        }).detach();
+    }
+}
+
+}  // namespace sm89

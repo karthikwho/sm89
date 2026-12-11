@@ -1,16 +1,37 @@
-// sm89-inspect: dump GGUF metadata/tensor directory, optionally dequantize
-// the first values of one tensor. Development/verification tool (Phase 1).
+// sm89 entry point (binary name kept as sm89-inspect for Makefile/legacy use):
+//
+//   sm89-inspect inspect <file.gguf> [--tensor NAME --print N]   (dump GGUF)
+//   sm89-inspect gen <shard1> [shard2...] --prompt "..." [--max-new N]
+//   sm89-inspect serve <shard1> [shard2...] [--port 8092]        (HTTP server)
+//
+// Legacy form (argv[1] ends in .gguf) is inspect, exactly as before.
 #include <cinttypes>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <map>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
 #include "sm89/dequant.hpp"
 #include "sm89/gguf.hpp"
+#include "sm89/model.hpp"
+#include "sm89/server.hpp"
+#include "sm89/tokenizer.hpp"
 
-static void print_value(const sm89::MetaValue& v) {
+namespace {
+
+void print_usage(std::FILE* out) {
+    std::fprintf(out,
+                 "usage:\n"
+                 "  sm89 inspect <file.gguf> [--tensor NAME --print N]\n"
+                 "  sm89 gen <shard1> [shard2...] --prompt \"...\" [--max-new N]\n"
+                 "  sm89 serve <shard1> [shard2...] [--port N]\n"
+                 "  sm89-inspect <file.gguf> [--tensor NAME --print N]   (legacy inspect)\n");
+}
+
+void print_value(const sm89::MetaValue& v) {
     if (v.is_string()) {
         std::printf("%s", v.as_string().c_str());
     } else if (v.is_array()) {
@@ -22,15 +43,15 @@ static void print_value(const sm89::MetaValue& v) {
     }
 }
 
-int main(int argc, char** argv) {
-    if (argc < 2) {
-        std::fprintf(stderr, "usage: sm89-inspect <file.gguf> [--tensor NAME --print N]\n");
+int cmd_inspect(int argc, char** argv, int first) {
+    if (first >= argc) {
+        std::fprintf(stderr, "usage: sm89 inspect <file.gguf> [--tensor NAME --print N]\n");
         return 2;
     }
-    const char* path = argv[1];
+    const char* path = argv[first];
     const char* tensor_name = nullptr;
     long print_n = 0;
-    for (int i = 2; i < argc; ++i) {
+    for (int i = first + 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--tensor") == 0 && i + 1 < argc) {
             tensor_name = argv[++i];
         } else if (std::strcmp(argv[i], "--print") == 0 && i + 1 < argc) {
@@ -99,4 +120,150 @@ int main(int argc, char** argv) {
         std::printf("\n");
     }
     return 0;
+}
+
+bool ends_with(const char* s, const char* suffix) {
+    size_t a = std::strlen(s), b = std::strlen(suffix);
+    return a >= b && std::strcmp(s + a - b, suffix) == 0;
+}
+
+// Loads in place: Model holds non-movable GgufFiles, so it is never returned by value.
+void load_model_and_tokenizer(const std::vector<std::string>& shards, sm89::Model& model,
+                              sm89::Tokenizer& tok) {
+    {
+        sm89::GgufFile f;
+        f.open(shards.front());  // tokenizer metadata lives in the first shard
+        tok.load(f);
+    }
+    std::fprintf(stderr, "sm89: loading model (%zu shard%s)...\n", shards.size(),
+                 shards.size() == 1 ? "" : "s");
+    model.load(shards);
+    std::fprintf(stderr, "sm89: model loaded (vocab %u, context %lld)\n", tok.vocab_size(),
+                 (long long) model.config().context_length);
+}
+
+struct ShardArgs {
+    std::vector<std::string> shards;
+    std::string prompt;
+    bool have_prompt = false;
+    long max_new = 128;
+    long port = 8092;
+};
+
+bool parse_shard_args(int argc, char** argv, int first, const char* sub, ShardArgs& out) {
+    for (int i = first; i < argc; ++i) {
+        std::string arg = argv[i];
+        auto value_after = [&](const char* flag, std::string& value) -> bool {
+            if (arg == flag) {
+                if (i + 1 >= argc) {
+                    std::fprintf(stderr, "sm89 %s: %s needs a value\n", sub, flag);
+                    return false;
+                }
+                value = argv[++i];
+                return true;
+            }
+            std::string prefix = std::string(flag) + "=";
+            if (arg.compare(0, prefix.size(), prefix) == 0) {
+                value = arg.substr(prefix.size());
+                return true;
+            }
+            return false;
+        };
+        std::string value;
+        if (value_after("--prompt", value)) {
+            out.prompt = value;
+            out.have_prompt = true;
+        } else if (value_after("--max-new", value)) {
+            out.max_new = std::atol(value.c_str());
+        } else if (value_after("--port", value)) {
+            out.port = std::atol(value.c_str());
+        } else if (arg.rfind("--", 0) == 0) {
+            std::fprintf(stderr, "sm89 %s: unknown argument: %s\n", sub, arg.c_str());
+            return false;
+        } else {
+            out.shards.push_back(arg);
+        }
+    }
+    if (out.shards.empty()) {
+        std::fprintf(stderr, "sm89 %s: at least one GGUF shard is required\n", sub);
+        return false;
+    }
+    return true;
+}
+
+int cmd_gen(int argc, char** argv, int first) {
+    ShardArgs args;
+    if (!parse_shard_args(argc, argv, first, "gen", args)) return 2;
+    if (!args.have_prompt) {
+        std::fprintf(stderr, "sm89 gen: --prompt \"...\" is required\n");
+        return 2;
+    }
+    if (args.max_new < 0) {
+        std::fprintf(stderr, "sm89 gen: --max-new must not be negative\n");
+        return 2;
+    }
+    try {
+        sm89::Model model;
+        sm89::Tokenizer tok;
+        load_model_and_tokenizer(args.shards, model, tok);
+        std::vector<uint32_t> prompt_ids = tok.encode(args.prompt);
+        std::vector<uint32_t> ids = model.generate(prompt_ids, (int) args.max_new);
+        const sm89::ModelConfig& cfg = model.config();
+        std::vector<uint32_t> kept;
+        for (uint32_t id : ids) {
+            if (id != cfg.eos_id && id != cfg.pad_id && id != tok.eos_id() && id != tok.pad_id()) {
+                kept.push_back(id);
+            }
+        }
+        std::string text = tok.decode(kept);
+        std::fprintf(stderr, "sm89 gen: %zu prompt tokens, %zu generated tokens\n", prompt_ids.size(),
+                     kept.size());
+        std::fwrite(text.data(), 1, text.size(), stdout);  // decoded text only, nothing else
+        std::fflush(stdout);
+        return 0;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "sm89 gen: %s\n", e.what());
+        return 1;
+    }
+}
+
+int cmd_serve(int argc, char** argv, int first) {
+    ShardArgs args;
+    if (!parse_shard_args(argc, argv, first, "serve", args)) return 2;
+    if (args.port <= 0 || args.port > 65535) {
+        std::fprintf(stderr, "sm89 serve: --port must be 1..65535\n");
+        return 2;
+    }
+    try {
+        sm89::Model model;
+        sm89::Tokenizer tok;
+        load_model_and_tokenizer(args.shards, model, tok);
+        return sm89::run_server(model, tok, (int) args.port);
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "sm89 serve: %s\n", e.what());
+        return 1;
+    }
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    if (argc < 2) {
+        print_usage(stderr);
+        return 2;
+    }
+    const char* cmd = argv[1];
+    if (std::strcmp(cmd, "--help") == 0 || std::strcmp(cmd, "-h") == 0 || std::strcmp(cmd, "help") == 0) {
+        print_usage(stdout);
+        return 0;
+    }
+    if (ends_with(cmd, ".gguf")) {
+        return cmd_inspect(argc, argv, 1);  // legacy sm89-inspect <file.gguf> ...
+    }
+    if (std::strcmp(cmd, "inspect") == 0) return cmd_inspect(argc, argv, 2);
+    if (std::strcmp(cmd, "gen") == 0) return cmd_gen(argc, argv, 2);
+    if (std::strcmp(cmd, "serve") == 0) return cmd_serve(argc, argv, 2);
+    std::fprintf(stderr, "sm89: unknown subcommand: %s\n", cmd);
+    print_usage(stderr);
+    return 2;
 }
