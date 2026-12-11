@@ -186,20 +186,72 @@ def tier_a_capture_basalt(args):
         "--max-context", "16384", "--kv", "q4_0",
         "--prefill", "4096",
         "--vram-reserve-mib", "128",
+        "--resident-experts",
         "--reproducible",
     ]
     print("Basalt oracle (REQUIRES GPU-FREE test window):", " ".join(cmd), file=sys.stderr)
     prompt = ",".join(str(i) for i in SPEC_PROMPT)
-    inp = f"GEN 140 temperature=0 {prompt}\nQUIT\n"
     t0 = time.time()
-    p = subprocess.run(cmd, input=inp, capture_output=True, text=True, timeout=1800)
-    ids = []
-    for line in p.stdout.splitlines():
-        line = line.strip()
-        if line.startswith("T "):
-            ids.append(int(line.split()[1]))
-    log = p.stderr + p.stdout
+    # Interactive drive: wait for READY, then GEN (a one-shot piped
+    # GEN+QUIT races the serve loop and captures nothing).
+    import queue
     import re
+    import threading
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, text=True, bufsize=1)
+    lines_q: "queue.Queue[str]" = queue.Queue()
+
+    def reader():
+        try:
+            for line in proc.stdout:
+                lines_q.put(line)
+        except Exception:
+            pass
+        lines_q.put(None)
+
+    threading.Thread(target=reader, daemon=True).start()
+    log_lines = []
+    ids = []
+    try:
+        # Phase 1: until READY.
+        while True:
+            line = lines_q.get(timeout=240)
+            if line is None:
+                raise RuntimeError("oracle exited before READY")
+            log_lines.append(line)
+            if line.startswith("READY"):
+                break
+        proc.stdin.write(f"GEN 140 temperature=0 {prompt}\n")
+        proc.stdin.flush()
+        # Phase 2: until DONE.
+        while True:
+            line = lines_q.get(timeout=240)
+            if line is None:
+                break
+            log_lines.append(line)
+            s = line.strip()
+            if s == "DONE":
+                break
+            if s.startswith("T "):
+                ids.append(int(s.split()[1]))
+    except Exception as e:
+        print(f"oracle drive error: {e!r} (ids so far: {len(ids)})", file=sys.stderr)
+    finally:
+        try:
+            with open(os.path.join(GOLDEN, "spec140.oracle.log"), "w") as f:
+                f.writelines(log_lines[-300:])
+        except Exception:
+            pass
+        try:
+            proc.stdin.write("QUIT\n")
+            proc.stdin.flush()
+        except Exception:
+            pass
+        try:
+            proc.wait(timeout=30)
+        except Exception:
+            proc.terminate()
+    log = "".join(log_lines)
     m = re.search(r"expert cache (\d+) slots", log) or re.search(r"token graph hit path: (\d+) resident experts", log)
     logged = int(m.group(1)) if m else None
     print(f"captured {len(ids)} ids in {time.time()-t0:.1f}s; logged slots={logged} "

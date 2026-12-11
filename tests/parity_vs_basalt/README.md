@@ -51,6 +51,24 @@ Exit 0 = token-identical over all 140 ids (route-tail-skip R3 must be
 replicated in SM89 for this to pass; without it expect a first-diff
 within a few tokens from accumulation-order + R3 divergence).
 
+## First Tier-A measurement (2026-12-11, pinned oracle)
+
+Golden captured (`golden/spec140.txt`, prof sha256 `7d8fd00e…`, logged
+slots 1135 = predicted 1135 ✓, oracle decode hit rate 54.7%):
+
+| SM89 config | Agreement | First diff |
+|---|---|---|
+| exact (R=0) | 0/140 | idx 0: golden 13 vs SM89 198 |
+| R3 + derived held | 4/140 | idx 0: golden 13 vs SM89 11 |
+
+R3 replication moves toward Basalt but is not yet token-identical; the
+remaining gap is under investigation (router numerics double-vs-float,
+KV q4_0-vs-F32, kernel accumulation order on a flat gibberish prompt).
+Note the France Tier-B probe *is* token-identical (strong attractor);
+the spec prompt is the worst case. Daily-Basalt token identity
+(spec=8 windows + adaptive swaps + elastic KV) additionally requires
+reproducing draft windows and placement history — see pitfalls.
+
 ## Tier B — HTTP chat probes
 
 ```sh

@@ -1,0 +1,300 @@
+basalt load: weights 6634598912 15134585344
+basalt load: share ram 2448949248 10585178112
+basalt load: weights 6786642432 15134585344
+basalt load: share ram 2600992768 10585178112
+basalt load: weights 6938685952 15134585344
+basalt load: share ram 2753036288 10585178112
+basalt load: weights 7073624576 15134585344
+basalt load: share ram 2887974912 10585178112
+basalt load: weights 7225668096 15134585344
+basalt load: share ram 3040018432 10585178112
+basalt load: weights 7377711616 15134585344
+basalt load: share ram 3192061952 10585178112
+basalt load: weights 7529755136 15134585344
+basalt load: share ram 3344105472 10585178112
+basalt load: weights 7681798656 15134585344
+basalt load: share ram 3496148992 10585178112
+basalt load: weights 7833842176 15134585344
+basalt load: share ram 3648192512 10585178112
+basalt load: weights 7985885696 15134585344
+basalt load: share ram 3800236032 10585178112
+basalt load: weights 8137929216 15134585344
+basalt load: share ram 3952279552 10585178112
+basalt load: weights 8289972736 15134585344
+basalt load: share ram 4104323072 10585178112
+basalt load: weights 8442016256 15134585344
+basalt load: share ram 4256366592 10585178112
+basalt load: weights 8594059776 15134585344
+basalt load: share ram 4408410112 10585178112
+basalt load: weights 8746103296 15134585344
+basalt load: share ram 4560453632 10585178112
+basalt load: weights 8898146816 15134585344
+basalt load: share ram 4712497152 10585178112
+basalt load: weights 9050190336 15134585344
+basalt load: share ram 4864540672 10585178112
+basalt load: weights 9202233856 15134585344
+basalt load: share ram 5016584192 10585178112
+basalt load: weights 9354277376 15134585344
+basalt load: share ram 5168627712 10585178112
+basalt load: weights 9506320896 15134585344
+basalt load: share ram 5320671232 10585178112
+basalt load: weights 9658364416 15134585344
+basalt load: share ram 5472714752 10585178112
+basalt load: weights 9810407936 15134585344
+basalt load: share ram 5624758272 10585178112
+basalt load: weights 9962451456 15134585344
+basalt load: share ram 5776801792 10585178112
+basalt load: weights 10114494976 15134585344
+basalt load: share ram 5928845312 10585178112
+basalt load: weights 10266538496 15134585344
+basalt load: share ram 6080888832 10585178112
+basalt load: weights 10418582016 15134585344
+basalt load: share ram 6232932352 10585178112
+basalt load: weights 10570625536 15134585344
+basalt load: share ram 6384975872 10585178112
+basalt load: weights 10722669056 15134585344
+basalt load: share ram 6537019392 10585178112
+basalt load: weights 10874712576 15134585344
+basalt load: share ram 6689062912 10585178112
+basalt load: weights 11026756096 15134585344
+basalt load: share ram 6841106432 10585178112
+basalt load: weights 11178799616 15134585344
+basalt load: share ram 6993149952 10585178112
+basalt load: weights 11330843136 15134585344
+basalt load: share ram 7145193472 10585178112
+basalt load: weights 11482886656 15134585344
+basalt load: share ram 7297236992 10585178112
+basalt load: weights 11634930176 15134585344
+basalt load: share ram 7449280512 10585178112
+basalt load: weights 11786973696 15134585344
+basalt load: share ram 7601324032 10585178112
+basalt load: weights 11939017216 15134585344
+basalt load: share ram 7753367552 10585178112
+basalt load: weights 12091060736 15134585344
+basalt load: share ram 7905411072 10585178112
+basalt load: weights 12243104256 15134585344
+basalt load: share ram 8057454592 10585178112
+basalt load: weights 12395147776 15134585344
+basalt load: share ram 8209498112 10585178112
+basalt load: weights 12547191296 15134585344
+basalt load: share ram 8361541632 10585178112
+basalt load: weights 12699234816 15134585344
+basalt load: share ram 8513585152 10585178112
+basalt load: weights 12851278336 15134585344
+basalt load: share ram 8665628672 10585178112
+basalt load: weights 13003321856 15134585344
+basalt load: share ram 8817672192 10585178112
+basalt load: weights 13155365376 15134585344
+basalt load: share ram 8969715712 10585178112
+basalt load: weights 13307408896 15134585344
+basalt load: share ram 9121759232 10585178112
+basalt load: weights 13459452416 15134585344
+basalt load: share ram 9273802752 10585178112
+basalt load: weights 13611495936 15134585344
+basalt load: share ram 9425846272 10585178112
+basalt load: weights 13763539456 15134585344
+basalt load: share ram 9577889792 10585178112
+basalt load: weights 13915582976 15134585344
+basalt load: share ram 9729933312 10585178112
+basalt load: weights 14067626496 15134585344
+basalt load: share ram 9881976832 10585178112
+basalt load: weights 14219670016 15134585344
+basalt load: share ram 10034020352 10585178112
+basalt load: weights 14371713536 15134585344
+basalt load: share ram 10186063872 10585178112
+basalt load: weights 14523757056 15134585344
+basalt load: share ram 10338107392 10585178112
+basalt load: weights 14675800576 15134585344
+basalt load: share ram 10490150912 10585178112
+basalt load: share ram 10585178112 10585178112
+basalt load: weights 14770827776 15134585344
+basalt load: weights 14923002368 15134585344
+basalt load: weights 15076094464 15134585344
+basalt load: share cuda0 4549407232 4549407232
+basalt: FileExpertSource: cache complement: allocation 0.0 s, registration 0.3 s, 10.30 GB read in the start's pass (unbuffered)
+basalt: FileExpertSource: mapped pinned cache complement ready: resident 9.59 GiB, pinned 9.59 GiB in 6 s; page-locked and mapped
+basalt generate: resident RAM mode: 9.59 GiB of experts in RAM (page-locked), 1135 in the GPU cache; adaptive swaps off
+basalt generate: PLE table: direct (--ple-io auto: 4.8 GiB available, 10.7 table + 4.0 reserve; some experts are read from the file)
+basalt serve: the prompt path borrows 681 CUDA0 cache slots (1.20 GiB)
+basalt: mid_chain: sm_90+ TMA only (20 SMs, 101376 B optin smem); using hc_fused + dense_tc on sm_89
+basalt verify: side branches at stream priority -5
+basalt verify: the MoE tail planned on the device
+basalt verify: the CPU pool warms its likeliest next-layer expert between doorbells
+basalt verify: window up to 2 tokens, 37.4 MiB of device buffers
+basalt verify: batch windows of up to 1 sequences (layers [0, 40))
+basalt generate: experts live in VRAM 2.0 GiB (11%), peer GPU 0.0 GiB (0%), RAM 9.6 GiB (53%), file (SSD) 6.4 GiB (36%); 18.0 GiB in all
+basalt: warning: 3649 experts on SSD (6.4 GiB) · free 6.4 GiB RAM, or a smaller quant, gpu 0,1 with gpu-mode peer
+basalt serve: RAM 4.56 GiB free
+basalt: qsa_dec_attn route: fused_merge=1 mode=5 G=8 n_head=16 head_dim=256
+basalt verify: captured the 1-token window (upload no error, sync no error), 0 programmatic dependent launches
+basalt verify: captured the 2-token window (upload no error, sync no error), 0 programmatic dependent launches
+INFO elastic_kv_ceiling=16384
+basalt serve: elastic KV: about 16384 cells fit in the 1 session (16384 at full context) before the expert cache reaches the 290 slots a prompt chunk needs
+INFO spill_experts=3649 spill_total=10240 spill_bytes=6882852864
+basalt load: weights 15134585344 15134585344
+basalt verify: captured the 1-token window (upload no error, sync no error), 0 programmatic dependent launches
+basalt verify: captured the 2-token window (upload no error, sync no error), 0 programmatic dependent launches
+basalt batch: a read lends cache slots for a part of 4096 tokens (chunk 4096): its buffers need 1.20 GiB, 1.09 GiB is free and 1.12 GiB of it stays free
+basalt batch: a read lends cache slots for a part of 2304 tokens (chunk 2304): its buffers need 0.84 GiB, 1.08 GiB is free and 1.12 GiB of it stays free
+basalt serve: prompt path warmed by two internal prompts of 4097 and 2305 tokens (both read) in 6.5 s
+basalt serve: 1099 MiB of VRAM free with everything loaded
+INFO logit_bias=248320 context=16384 spec=1 mtp_max=0 lookup=0 batch_slots=1 slot_cache=1 slot0_solo=1 solo_any_slot=1 continuous=1 engine=0.5.7
+INFO eos_ids=248044,248046
+INFO text_prompt=1
+INFO commit=b20be1d1a9-dirty cpu_l3=0-19
+INFO lossy=--route-tail-skip
+basalt serve: checkpoint pool: 9 checkpoints of 63.2 MiB and one for a save, 632 MiB page-locked
+basalt serve: reproducible elastic KV: 1024 MiB free in the startup budget
+INFO quant=unknown gpus=0000:01:00.0 kv=q4_0 kv_resident=0 expert_slots=1135 expert_cache_mib=2046 expert_slots_primary=1135 expert_cache_primary_mib=2046 spec=1 mtp_max=0 lookup=0 vram_free_mib=1035 cvec=0 arena_mib=9822 pool_workers=13 pcie_frac=0.34 conversation_cache_mib=0 conversation_cache_slots=4 conversation_cache_min_free_mib=2560 conversation_cache_min_tokens=0 tail_role_token=-1 vram_elastic=0 ram_experts_mib=9822 
+INFO elastic_kv_ceiling=16384
+READY 16384 stop
+basalt serve: elastic KV: 4368 -> 4368 cells backed, the expert cache 1135 -> 1135 slots, in 0.1 ms
+RESUME 0
+PP 1 4 40 25.2
+PP 2 4 79 25.4
+PP 3 4 108 27.7
+PP 3 4 109 27.5
+REUSED 0
+T 13
+T 198
+T 672
+T 82
+T 29
+T 1167
+T 25
+T 2500
+T 310
+T 1236
+T 264
+T 709
+T 421
+T 4523
+T 264
+T 709
+T 30
+T 353
+T 599
+T 264
+T 709
+T 421
+T 4523
+T 264
+T 709
+T 13
+T 198
+T 727
+T 1236
+T 2797
+T 261
+T 2007
+T 1590
+T 198
+T 262
+T 460
+T 12102
+T 374
+T 25
+T 830
+T 478
+T 374
+T 198
+T 40
+T 1318
+T 310
+T 1236
+T 264
+T 709
+T 421
+T 4523
+T 264
+T 709
+T 13
+T 198
+T 727
+T 1236
+T 2797
+T 261
+T 2007
+T 1590
+T 198
+T 262
+T 460
+T 12102
+T 374
+T 25
+T 830
+T 478
+T 374
+T 198
+T 40
+T 1318
+T 310
+T 1236
+T 264
+T 709
+T 421
+T 4523
+T 264
+T 709
+T 13
+T 198
+T 727
+T 1236
+T 2797
+T 261
+T 2007
+T 1590
+T 198
+T 262
+T 460
+T 12102
+T 374
+T 25
+T 830
+T 478
+T 374
+T 198
+T 40
+T 1318
+T 310
+T 1236
+T 264
+T 709
+T 421
+T 4523
+T 264
+T 709
+T 13
+T 198
+T 727
+T 1236
+T 2797
+T 261
+T 2007
+T 1590
+T 198
+T 262
+T 460
+T 12102
+T 374
+T 25
+T 830
+T 478
+T 374
+T 198
+T 40
+T 1318
+T 310
+T 1236
+T 264
+T 709
+T 421
+T 4523
+T 264
+T 709
+T 13
+T 198
+T 727
+DONE 140 4 109.6 3252.6 length 0 0 0 13163 24069 0 485 0.0 4 0 140
+basalt serve: prompt 4 tokens = 0 reused + 4 read in 110 ms (36.5 tok/s), 140 generated in 3253 ms (43.0 tok/s), drafts accepted 0 of 0, 1 checkpoints
+basalt serve: decode expert cache hit rate: 54.7% (13163 hits / 24069 lookups)
