@@ -284,15 +284,17 @@ struct MvOut {
     float* y;
 };
 // Batch several dense projections of the same x under one GPU upload+sync.
-// Same GPU-offload policy as kernels::matvec (types 8/14, rows*cols >= 2^20
-// per entry); falls back to per-tensor mv() on any mismatch/failure.
+// GPU-offload policy: types 8/14, rows*cols >= 2^16 per entry (lower than
+// kernels::matvec's 2^20 single-call threshold so the SSM beta/alpha
+// projection (64x2048) joins the qkv projection in one round-trip);
+// falls back to per-tensor mv() on any mismatch/failure.
 bool mv_multi(const float* x, const MvOut* outs, int64_t n) {
     bool ok = n > 0 && n <= 16;
     const int64_t cols = ok ? outs[0].t->cols() : 0;
     GpuMvEntry entries[16];
     for (int64_t i = 0; ok && i < n; ++i) {
         const TensorRef& t = *outs[i].t;
-        if (t.cols() != cols || t.rows() <= 0 || t.rows() * cols < (int64_t(1) << 20)) ok = false;
+        if (t.cols() != cols || t.rows() <= 0 || t.rows() * cols < (int64_t(1) << 16)) ok = false;
         entries[i] = {t.type, t.data, t.rows(), outs[i].y};
     }
     if (ok && sm89_gpu_matvec_multi(entries, n, cols, x)) return true;
