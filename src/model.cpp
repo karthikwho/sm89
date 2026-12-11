@@ -106,7 +106,7 @@ float vec_norm(const float* x, int64_t n) {
 }
 
 bool type_supported_by_kernels(uint32_t t) {
-    return t == 0 || t == 1 || t == 8 || t == 12 || t == 13 || t == 30;
+    return t == 0 || t == 1 || t == 8 || t == 12 || t == 13 || t == 14 || t == 23 || t == 30;
 }
 uint64_t row_bytes(uint32_t t, int64_t cols) {
     int64_t e = 0;
@@ -198,16 +198,18 @@ void mv_rows(const uint8_t* base, uint32_t type, int64_t cols, int64_t row0, int
     uint64_t bb = 0;
     type_geom(type, &be, &bb);
     const uint64_t rb = (uint64_t) (cols / be) * bb;
-    float buf[256];
-    for (int64_t r = 0; r < nrows; ++r) {
-        const uint8_t* row = w + (size_t) r * (size_t) rb;
-        float acc = 0.0f;
-        for (int64_t c0 = 0; c0 < cols; c0 += be) {
-            dequant_row_local(type, row + (size_t) (c0 / be) * (size_t) bb, be, buf);
-            for (int64_t i = 0; i < be; ++i) acc += buf[i] * x[c0 + i];
+    kernels::parallel_for_chunks(nrows, nrows * cols, [&](int64_t r0, int64_t r1) {
+        float buf[256];
+        for (int64_t r = r0; r < r1; ++r) {
+            const uint8_t* row = w + (size_t) r * (size_t) rb;
+            float acc = 0.0f;
+            for (int64_t c0 = 0; c0 < cols; c0 += be) {
+                dequant_row_local(type, row + (size_t) (c0 / be) * (size_t) bb, be, buf);
+                for (int64_t i = 0; i < be; ++i) acc += buf[i] * x[c0 + i];
+            }
+            y[r] = acc;
         }
-        y[r] = acc;
-    }
+    });
 }
 
 struct TensorRef {

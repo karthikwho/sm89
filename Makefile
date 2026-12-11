@@ -1,6 +1,6 @@
 # SM89 — Phase 1 build (CPU-only). CUDA arrives in Phase 3 (`make cuda`).
 CXX      ?= g++
-CXXFLAGS ?= -O2 -std=c++20 -Wall -Wextra -pthread -Iinclude
+CXXFLAGS ?= -O2 -std=c++20 -Wall -Wextra -pthread -march=x86-64-v3 -Iinclude
 BUILD     := build
 
 LIB_SRCS := $(filter-out src/main.cpp,$(wildcard src/*.cpp))

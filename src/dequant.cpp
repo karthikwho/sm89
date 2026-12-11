@@ -80,6 +80,9 @@ uint64_t block_bytes(uint32_t type, uint64_t* elems_per_block) {
         case 8: *elems_per_block = 32; return 34;  // Q8_0
         case 12: *elems_per_block = 256; return 144;  // Q4_K
         case 13: *elems_per_block = 256; return 176;  // Q5_K
+        case 14: *elems_per_block = 256; return 210;  // Q6_K
+        case 20: *elems_per_block = 32; return 18;    // IQ4_NL
+        case 23: *elems_per_block = 256; return 136;  // IQ4_XS
         case 30: *elems_per_block = 1; return 2;   // BF16
         default: throw std::runtime_error("dequant: unsupported ggml type " + std::to_string(type));
     }
@@ -159,6 +162,67 @@ void dequantize_row(const void* src, uint32_t type, int64_t n, float* dst) {
                     is += 2;
                     u1 <<= 2;
                     u2 <<= 2;
+                }
+            }
+            return;
+        }
+        case 14: {  // Q6_K
+            for (int64_t i = 0; i < nb; ++i) {
+                const uint8_t* blk = (const uint8_t*) src + (size_t) i * 210;
+                const uint8_t* ql = blk;
+                const uint8_t* qh = blk + 128;
+                const int8_t* sc = (const int8_t*) (blk + 192);
+                uint16_t dbits;
+                std::memcpy(&dbits, blk + 208, 2);
+                const float d = f16_to_f32(dbits);
+                float* y = dst + i * 256;
+                for (int p = 0; p < 256; ++p) {
+                    const int chunk = p / 32, within = p % 32;
+                    const int a = chunk / 4, rem = chunk % 4;
+                    const int s = rem / 2, hi = rem % 2;
+                    const int qlc = (ql[a * 64 + hi * 32 + within] >> (4 * s)) & 0xF;
+                    const int qhc = (qh[a * 32 + within] >> (2 * (chunk % 4))) & 0x3;
+                    y[p] = (float) ((qlc | (qhc << 4)) - 32) * (float) sc[p / 16] * d;
+                }
+            }
+            return;
+        }
+        case 20: {  // IQ4_NL
+            static constexpr int kVals[16] = {-127, -104, -83, -65, -49, -35, -22, -10,
+                                              1,    13,   25,   38,   53,   69,   89,   113};
+            for (int64_t i = 0; i < nb; ++i) {
+                const uint8_t* blk = (const uint8_t*) src + (size_t) i * 18;
+                uint16_t dbits;
+                std::memcpy(&dbits, blk, 2);
+                const float d = f16_to_f32(dbits);
+                const uint8_t* qs = blk + 2;
+                float* y = dst + i * 32;
+                for (int j = 0; j < 16; ++j) {
+                    y[j] = d * (float) kVals[qs[j] & 0x0F];
+                    y[j + 16] = d * (float) kVals[qs[j] >> 4];
+                }
+            }
+            return;
+        }
+        case 23: {  // IQ4_XS
+            static constexpr int kVals[16] = {-127, -104, -83, -65, -49, -35, -22, -10,
+                                              1,    13,   25,   38,   53,   69,   89,   113};
+            for (int64_t i = 0; i < nb; ++i) {
+                const uint8_t* blk = (const uint8_t*) src + (size_t) i * 136;
+                uint16_t dbits, sh;
+                std::memcpy(&dbits, blk, 2);
+                std::memcpy(&sh, blk + 2, 2);
+                const float d = f16_to_f32(dbits);
+                const uint8_t* sl = blk + 4;
+                const uint8_t* qs = blk + 8;
+                float* y = dst + i * 256;
+                for (int p = 0; p < 256; ++p) {
+                    const int g = p / 32, within = p % 32;
+                    const int sc6 = ((sl[g / 2] >> (4 * (g % 2))) & 0xF) | (((sh >> (2 * g)) & 0x3) << 4);
+                    const int j = within % 16;
+                    const uint8_t byte = qs[g * 16 + j];
+                    const int nib = within < 16 ? (byte & 0xF) : (byte >> 4);
+                    y[p] = d * (float) (sc6 - 32) * (float) kVals[nib];
                 }
             }
             return;

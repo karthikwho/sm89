@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <vector>
 
 namespace sm89::kernels {
@@ -26,6 +27,12 @@ void softmax(float* x, int64_t n);
 // tensor bytes of ggml `type` (see dequant.hpp for supported types).
 void matvec(const uint8_t* w, uint32_t type, int64_t rows, int64_t cols,
             const float* x, float* y);
+
+// Run fn(begin, end) over a partition of [0, n) on the persistent thread
+// pool (serial when threads==1 or work_elems is below the pool threshold).
+// fn must be safe to call concurrently on disjoint ranges.
+void parallel_for_chunks(int64_t n, int64_t work_elems,
+                         const std::function<void(int64_t, int64_t)>& fn);
 
 // ---- rotary embeddings (MRoPE sections, text path: all sections use pos) ----
 struct RopeSpec {
