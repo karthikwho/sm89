@@ -27,10 +27,14 @@
     "--vram-reserve-mib",
     "128",
     "--resident-experts",
-    "--reproducible"
+    "--reproducible",
+    "--dump-routing",
+    "/home/atomic/engines/sm89/tests/parity_vs_basalt/golden/routing_dump.bin",
+    "--exp",
+    "concur9_logit_hash=1"
   ],
   "n_ids": 140,
-  "captured_at": "2026-12-11T22:51:37+0530",
+  "captured_at": "2026-12-11T22:55:47+0530",
   "expert_cache": 1129,
   "predicted_n_sized": 1135,
   "logged_slots": 1135,

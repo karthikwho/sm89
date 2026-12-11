@@ -59,7 +59,18 @@ slots 1135 = predicted 1135 ✓, oracle decode hit rate 54.7%):
 | SM89 config | Agreement | First diff |
 |---|---|---|
 | exact (R=0) | 0/140 | idx 0: golden 13 vs SM89 198 |
-| R3 + derived held | 4/140 | idx 0: golden 13 vs SM89 11 |
+| R3 + derived held (Q8_K activations) | 4/140 | idx 0: golden 13 vs SM89 11 |
+| R3 + held + **float activations, tail-skip from pos 0** | **140/140** | — (two consecutive runs ✓) |
+
+Key findings: the GEN oracle applies tail-skip from position 0 (all
+prompt positions go through verify windows), unlike the HTTP prefill
+path. Q8_K integer activations were the main numerics divergence —
+float activations match Basalt's CUDA numerics closely enough for
+token identity here (routing agreement 1453/1920 ids, pos0 298/320;
+remaining diffs are rank-order swaps among near-tie weights that do
+not change the argmax trajectory on this prompt). Command:
+`run_parity.py tier-a-sm89 --route-tail-skip 3 --held-file
+golden/held_cache1129.txt --float-acts` (route-from-pos defaults to 0).
 
 R3 replication moves toward Basalt but is not yet token-identical; the
 remaining gap is under investigation (router numerics double-vs-float,
@@ -68,6 +79,15 @@ Note the France Tier-B probe *is* token-identical (strong attractor);
 the spec prompt is the worst case. Daily-Basalt token identity
 (spec=8 windows + adaptive swaps + elastic KV) additionally requires
 reproducing draft windows and placement history — see pitfalls.
+
+Measured 2026-12-11 (SM89 float-acts server vs live daily Basalt):
+france-off PASS token-identical; coding differs by exactly one
+character (`'` vs `"` quote style, identical length/output otherwise);
+trap wording differs, answer $0.05 correct in both. Basalt's own trap
+answer also changed between two captures minutes apart — daily
+placement/spec-window drift makes live Basalt non-deterministic
+run-to-run, so token-identity vs *daily* is not a well-defined target;
+the pinned Tier-A oracle above is the achievable equivalence.
 
 ## Tier B — HTTP chat probes
 

@@ -1190,6 +1190,8 @@ std::vector<uint32_t> Model::generate(const std::vector<uint32_t>& prompt, int m
     st.route_from_pos = (cfg_.route_tail_skip > 0 && !prompt.empty())
                             ? (int64_t) prompt.size() - 1
                             : INT64_MAX;
+    if (const char* e = std::getenv("SM89_ROUTE_FROM_POS"))
+        st.route_from_pos = std::atoll(e);  // diagnostic override (oracle parity)
     uint32_t next = 0;
     for (uint32_t tok : prompt) {
         if (tok >= st.vocab) throw std::runtime_error("model: prompt token out of vocab");

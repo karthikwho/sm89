@@ -274,12 +274,17 @@ def tier_a_capture_basalt(args):
     return 0 if ids else 1
 
 
-def sm89_ids(bin_path, max_new, route_tail_skip=None, held_file=None):
+def sm89_ids(bin_path, max_new, route_tail_skip=None, held_file=None,
+             float_acts=False, route_from_pos=None):
     env = dict(os.environ, SM89_THREADS=os.environ.get("SM89_THREADS", "12"))
     if route_tail_skip is not None:
         env["SM89_ROUTE_TAIL_SKIP"] = str(route_tail_skip)
     if held_file is not None:
         env["SM89_ROUTE_HELD_FILE"] = held_file
+    if float_acts:
+        env["SM89_FLOAT_ACTS"] = "1"
+    if route_from_pos is not None:
+        env["SM89_ROUTE_FROM_POS"] = str(route_from_pos)
     cmd = [bin_path, SHARDS[0], SHARDS[1]] + [str(i) for i in SPEC_PROMPT] + [str(max_new)]
     t0 = time.time()
     p = subprocess.run(cmd, capture_output=True, text=True, timeout=1800, env=env)
@@ -294,7 +299,8 @@ def sm89_ids(bin_path, max_new, route_tail_skip=None, held_file=None):
 
 def tier_a_sm89(args):
     golden_path = os.path.join(GOLDEN, "spec140.txt")
-    ids140, wall140 = sm89_ids(args.sm89_bin, 140, args.route_tail_skip, args.held_file)
+    ids140, wall140 = sm89_ids(args.sm89_bin, 140, args.route_tail_skip, args.held_file,
+                               args.float_acts, args.route_from_pos)
     print(f"SM89 generated {len(ids140)} ids, wall {wall140:.1f}s")
     rc = 0
     if os.path.exists(golden_path):
@@ -311,7 +317,8 @@ def tier_a_sm89(args):
         print(f"NO GOLDEN at {golden_path} — run tier-a-capture-basalt in a GPU test window first")
         rc = 2
     if args.speed:
-        _, wall1 = sm89_ids(args.sm89_bin, 1, args.route_tail_skip, args.held_file)
+        _, wall1 = sm89_ids(args.sm89_bin, 1, args.route_tail_skip, args.held_file,
+                            args.float_acts, args.route_from_pos)
         rate = 139 / max(wall140 - wall1, 1e-9)
         print(f"SM89 spec decode: {rate:.1f} tok/s (139 tok / {wall140 - wall1:.1f}s diff)")
     return rc
@@ -496,8 +503,8 @@ def routing_diff(args):
             if not line.startswith("R pos="):
                 continue
             parts = line.split()
-            pos = int(parts[0].split("=")[1])
-            lay = int(parts[1].split("=")[1])
+            pos = int(parts[1].split("=")[1])
+            lay = int(parts[2].split("=")[1])
             idstr = [p for p in parts if p.startswith("ids=")][0][4:]
             sm[(pos, lay)] = [int(x) for x in idstr.split(",")] if idstr else []
     if not segments:
@@ -593,6 +600,10 @@ def main():
     p.add_argument("--speed", action="store_true")
     p.add_argument("--route-tail-skip", type=int, default=None)
     p.add_argument("--held-file", default=None)
+    p.add_argument("--float-acts", action="store_true",
+                   help="SM89_FLOAT_ACTS=1 (float activations; required for Tier-A identity)")
+    p.add_argument("--route-from-pos", default="0",
+                   help="SM89_ROUTE_FROM_POS (GEN oracle applies tail-skip from pos 0)")
     p = sub.add_parser("tier-b")
     p.add_argument("--basalt-url", default="http://127.0.0.1:8090")
     p.add_argument("--sm89-url", default="http://127.0.0.1:8092")

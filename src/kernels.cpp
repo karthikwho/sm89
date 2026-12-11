@@ -1015,6 +1015,13 @@ void prepare_input(uint32_t type, const float* x, int64_t cols, PreparedInput& p
         }
     }
     prep.use_q8k = (type == 8 || type == 12 || type == 13) && cols % 256 == 0;
+    if (prep.use_q8k) {
+        static const bool float_acts = [] {
+            const char* e = std::getenv("SM89_FLOAT_ACTS");
+            return e && e[0] == '1';
+        }();
+        if (float_acts) prep.use_q8k = false;  // parity diagnostic: float-activation dots
+    }
     if (prep.use_q8k) quantize_q8k(x, cols, prep.acts);
 }
 
