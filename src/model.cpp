@@ -244,6 +244,19 @@ struct ModelImpl;
 // into the VRAM expert cache periodically when SM89_ADAPT_PIN=1.
 static void maybe_adapt_pin(ModelImpl& st, const ModelConfig& cfg);
 
+// GPU decode attention gate: -1 = off, else min position (env
+// SM89_GPU_ATTN_DECODE=1 enables, SM89_GPU_ATTN_DECODE_MINPOS overrides
+// the default 4096 threshold).
+static int64_t gpu_attn_decode_minpos() {
+    static const int64_t v = [] {
+        const char* e = std::getenv("SM89_GPU_ATTN_DECODE");
+        if (!(e && e[0] == '1')) return (int64_t) -1;
+        const char* m = std::getenv("SM89_GPU_ATTN_DECODE_MINPOS");
+        return m ? (int64_t) std::atoll(m) : (int64_t) 4096;
+    }();
+    return v;
+}
+
 static bool gpu_hc_wanted() {
     static const bool yes = [] {
         const char* e = std::getenv("SM89_GPU_HC");
@@ -1307,11 +1320,8 @@ uint32_t step_token(ModelImpl& st, const ModelConfig& cfg, uint32_t token) {
             ar.vcache.insert(ar.vcache.end(), st.vcur.begin(), st.vcur.end());
             // GPU KV upload for long-context decode attention (opt-in).
             {
-                static const bool gpu_attn_decode = [] {
-                    const char* e = std::getenv("SM89_GPU_ATTN_DECODE");
-                    return e && e[0] == '1';
-                }();
-                if (gpu_attn_decode && pos > 4096) {
+                const int64_t attn_min = gpu_attn_decode_minpos();
+                if (attn_min >= 0 && pos > attn_min) {
                     auto quantize_into = [&](const float* src, int64_t ncells, uint8_t* dst) {
                         const int64_t nblk = NKV * (HD / 32);
                         for (int64_t idx = 0; idx < ncells * nblk; ++idx) {
@@ -1334,7 +1344,7 @@ uint32_t step_token(ModelImpl& st, const ModelConfig& cfg, uint32_t token) {
                         }
                     };
                     thread_local std::vector<uint8_t> kq, vq;
-                    if (pos == 4097) {
+                    if (pos == attn_min + 1) {
                         const int64_t ncells = pos + 1;
                         kq.assign((size_t) ncells * NKV * (HD / 32) * 34, 0);
                         vq.assign((size_t) ncells * NKV * (HD / 32) * 34, 0);
@@ -1401,11 +1411,8 @@ uint32_t step_token(ModelImpl& st, const ModelConfig& cfg, uint32_t token) {
             float* attn_out = st.y4096.data();  // NH*HD scratch (4096 = 16*256)
             bool gpu_done = false;
             {
-                static const bool gpu_attn_decode = [] {
-                    const char* e = std::getenv("SM89_GPU_ATTN_DECODE");
-                    return e && e[0] == '1';
-                }();
-                if (gpu_attn_decode && pos > 4096) {
+                const int64_t attn_min = gpu_attn_decode_minpos();
+                if (attn_min >= 0 && pos > attn_min) {
                     int32_t cnt = (int32_t) st.sel_ids.size();
                     gpu_done = sm89_gpu_attention((int) l, st.attn_gated.data(), 1, NH, NKV, HD,
                                                   st.sel_ids.data(), &cnt, cnt, attn_out);
