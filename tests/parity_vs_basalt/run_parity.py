@@ -188,6 +188,8 @@ def tier_a_capture_basalt(args):
         "--vram-reserve-mib", "128",
         "--resident-experts",
         "--reproducible",
+        "--dump-routing", os.path.join(GOLDEN, "routing_dump.bin"),
+        "--exp", "concur9_logit_hash=1",
     ]
     print("Basalt oracle (REQUIRES GPU-FREE test window):", " ".join(cmd), file=sys.stderr)
     prompt = ",".join(str(i) for i in SPEC_PROMPT)
@@ -230,7 +232,7 @@ def tier_a_capture_basalt(args):
                 break
             log_lines.append(line)
             s = line.strip()
-            if s == "DONE":
+            if s.startswith("DONE") or len(ids) >= 140:
                 break
             if s.startswith("T "):
                 ids.append(int(s.split()[1]))
@@ -455,6 +457,97 @@ def longctx_probe(args):
     return ok
 
 
+# ---------------- Routing diff ----------------
+
+def routing_diff(args):
+    """Compare Basalt binary routing dump vs SM89 text routing dump.
+
+    Basalt records: {int32 layer, int32 k, k int32 ids, k float weights}
+    in execution order (serve path weights are unit/zero — ids only).
+    SM89 lines: `R pos=P layer=L ids=... wts=...` (dropped shown as -1,
+    matching Basalt's post-skip ids). Basalt record segments are grouped
+    into positions by layer resets to 0; alignment offset (first Basalt
+    position's absolute pos) is auto-detected by best agreement.
+    """
+    with open(args.basalt_dump, "rb") as f:
+        data = f.read()
+    records = []  # (layer, [ids])
+    off = 0
+    while off + 8 <= len(data):
+        lay, k = struct.unpack_from("<ii", data, off)
+        off += 8
+        ids = list(struct.unpack_from(f"<{k}i", data, off)) if k > 0 else []
+        off += 4 * k + 4 * k
+        records.append((lay, ids))
+    # Segment Basalt records into positions (layer sequence resets to 0).
+    segments = []
+    cur = []
+    for lay, ids in records:
+        if lay == 0 and cur:
+            segments.append(cur)
+            cur = []
+        cur.append((lay, ids))
+    if cur:
+        segments.append(cur)
+    # SM89 map.
+    sm = {}
+    with open(args.sm89_dump) as f:
+        for line in f:
+            if not line.startswith("R pos="):
+                continue
+            parts = line.split()
+            pos = int(parts[0].split("=")[1])
+            lay = int(parts[1].split("=")[1])
+            idstr = [p for p in parts if p.startswith("ids=")][0][4:]
+            sm[(pos, lay)] = [int(x) for x in idstr.split(",")] if idstr else []
+    if not segments:
+        print("no Basalt records parsed")
+        return 1
+    best = None
+    sm_positions = sorted({p for p, _ in sm})
+    for base in sm_positions:
+        tot = agree = 0
+        first_bad = None
+        for s_idx, seg in enumerate(segments):
+            pos = base + s_idx
+            for lay, bids in seg:
+                sids = sm.get((pos, lay))
+                if sids is None:
+                    continue
+                for a, b in zip(bids, sids):
+                    tot += 1
+                    if a == b:
+                        agree += 1
+                    elif first_bad is None:
+                        first_bad = (pos, lay, bids, sids)
+        if best is None or agree > best[0]:
+            best = (agree, tot, base, first_bad)
+    agree, tot, base, first_bad = best
+    print(f"Basalt records={len(records)} segments={len(segments)} "
+          f"SM89 positions={sm_positions[:3]}..{sm_positions[-1:] if sm_positions else []}")
+    print(f"best alignment: Basalt segment0 = SM89 pos {base}: ids agree {agree}/{tot}")
+    if first_bad:
+        pos, lay, bids, sids = first_bad
+        print(f"first routing diff at pos={pos} layer={lay}:\n  basalt={bids}\n  sm89  ={sids}")
+    # Per-position agreement at best alignment (first 3 positions detailed).
+    for s_idx, seg in enumerate(segments[:3]):
+        pos = base + s_idx
+        a = t = 0
+        for lay, bids in seg:
+            sids = sm.get((pos, lay), [])
+            for x, y in zip(bids, sids):
+                t += 1
+                a += x == y
+        print(f"  pos {pos}: {a}/{t} ids agree")
+    # LH logit hashes from oracle log, if present.
+    logp = os.path.join(GOLDEN, "spec140.oracle.log")
+    if os.path.exists(logp):
+        with open(logp) as f:
+            lhs = [l.strip() for l in f if l.startswith("LH ")]
+        print(f"oracle LH lines: {len(lhs)} (first: {lhs[0] if lhs else '-'})")
+    return 0 if agree == tot and tot > 0 else 1
+
+
 # ---------------- Speed ----------------
 
 def speed(args):
@@ -509,6 +602,9 @@ def main():
     p = sub.add_parser("tier-b-capture-basalt")
     p.add_argument("--basalt-url", default="http://127.0.0.1:8090")
     p.add_argument("--only", default=None, help="comma-separated probe names")
+    pr = sub.add_parser("routing-diff")
+    pr.add_argument("--basalt-dump", required=True)
+    pr.add_argument("--sm89-dump", required=True)
     p = sub.add_parser("speed")
     p.add_argument("--basalt-url", default="http://127.0.0.1:8090")
     p.add_argument("--sm89-bin", default=os.path.join(REPO, "build/test_model"))
@@ -518,6 +614,7 @@ def main():
           "tier-a-sm89": tier_a_sm89,
           "tier-b": tier_b,
           "tier-b-capture-basalt": tier_b_capture_basalt,
+          "routing-diff": routing_diff,
           "speed": speed}[args.cmd]
     sys.exit(fn(args))
 

@@ -721,6 +721,22 @@ void Model::reset() {
 
 namespace {
 
+// Parity diagnostics (env-gated, off by default): SM89_DUMP_ROUTING=<path>
+// writes per-layer router records; SM89_DUMP_LOGITS=1 writes first-token
+// top-5 logits to the routing file (or stderr). Used by
+// tests/parity_vs_basalt to isolate router vs held-set vs numerics.
+FILE* routing_dump_fp() {
+    static FILE* fp = [] {
+        const char* p = std::getenv("SM89_DUMP_ROUTING");
+        return p ? std::fopen(p, "w") : nullptr;
+    }();
+    return fp;
+}
+bool logits_dump_on() {
+    static const bool v = std::getenv("SM89_DUMP_LOGITS") != nullptr;
+    return v;
+}
+
 // ---- one token through the whole stack; returns the greedy next token ----
 uint32_t step_token(ModelImpl& st, const ModelConfig& cfg, uint32_t token) {
     const int64_t N = cfg.hidden, HC = cfg.hc_count, HCD = HC * N, LR = cfg.hc_low_rank;
@@ -1034,6 +1050,14 @@ uint32_t step_token(ModelImpl& st, const ModelConfig& cfg, uint32_t token) {
                     drop[i] = !held && rank >= cfg.route_tail_skip;
                 }
             }
+            if (FILE* dfp = routing_dump_fp()) {
+                std::fprintf(dfp, "R pos=%lld layer=%lld ids=", (long long) pos, (long long) l);
+                for (int64_t i = 0; i < kk; ++i) std::fprintf(dfp, "%s%d", i ? "," : "", drop[i] ? -1 : ids[i]);
+                std::fprintf(dfp, " wts=");
+                for (int64_t i = 0; i < kk; ++i)
+                    std::fprintf(dfp, "%s%.9g", i ? "," : "", drop[i] ? 0.0f : (float) ((double) wts[i] / wsc));
+                std::fprintf(dfp, "\n");
+            }
             const int64_t rows_per = w.ffn_gate_exps.rows();
             const int64_t ffn = cfg.expert_ffn;
             // Grouped GPU expert path (one launch per matrix for all picked
@@ -1111,6 +1135,27 @@ uint32_t step_token(ModelImpl& st, const ModelConfig& cfg, uint32_t token) {
     float bv = st.logits_vocab[0];
     for (uint32_t i = 1; i < st.vocab; ++i) {
         if (st.logits_vocab[i] > bv) { bv = st.logits_vocab[i]; best = i; }
+    }
+    if (logits_dump_on() || routing_dump_fp()) {
+        uint32_t top_ids[5] = {};
+        float top_vals[5] = {};
+        int n_top = 0;
+        for (uint32_t i = 0; i < st.vocab; ++i) {
+            float v = st.logits_vocab[i];
+            int at = n_top;
+            for (int k = 0; k < n_top; ++k)
+                if (v > top_vals[k]) { at = k; break; }
+            if (at < 5) {
+                for (int k = std::min(n_top, 4); k > at; --k) { top_ids[k] = top_ids[k - 1]; top_vals[k] = top_vals[k - 1]; }
+                top_ids[at] = i;
+                top_vals[at] = v;
+                if (n_top < 5) ++n_top;
+            }
+        }
+        FILE* out = routing_dump_fp() ? routing_dump_fp() : stderr;
+        std::fprintf(out, "L pos=%lld top=", (long long) pos);
+        for (int k = 0; k < n_top; ++k) std::fprintf(out, "%s%u:%.9g", k ? "," : "", top_ids[k], (double) top_vals[k]);
+        std::fprintf(out, "\n");
     }
     if (dbg_enabled()) {
         uint32_t second = 0;
