@@ -1,0 +1,21 @@
+{
+  "id": "chatcmpl-f2128d9c4abe22cd00000000",
+  "object": "chat.completion",
+  "created": 1797020551,
+  "model": "sm89-qwen4",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "The image features a plain white background. \n\nIn the upper-left quadrant, there is a large, solid red rectangle. To the right of the rectangle, positioned roughly in the center-right area of the frame, is a solid blue circle.\n\nIn the bottom-left corner, there is small black text that reads: \"SM89 1080P\"."
+      },
+      "finish_reason": "stop"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 2095,
+    "completion_tokens": 74,
+    "total_tokens": 2169
+  }
+}

@@ -90,6 +90,14 @@ placement/spec-window drift makes live Basalt non-deterministic
 run-to-run, so token-identity vs *daily* is not a well-defined target;
 the pinned Tier-A oracle above is the achievable equivalence.
 
+SM89 1080p result (2026-12-12): prompt_tokens=2095 (exact match),
+correct description (white bg, red rectangle upper-left, blue circle
+center-right, text "SM89 1080P" verbatim) in 2290s wall (CPU encode
+under pagecache pressure; Basalt golden took 102.7s via CPU fallback
+after GPU slot refusal + watchdog restart). Wording differs from
+Basalt's (both correct); SM89 has no slot-lending failure mode.
+Golden: `golden/vision1080_sm89.json` vs `golden/vision1080_basalt.json`.
+
 ## Tier B — HTTP chat probes
 
 ```sh
