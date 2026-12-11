@@ -813,6 +813,12 @@ void Model::reset() {
     st.seq.clear();
     st.pos = 0;
     st.route_from_pos = INT64_MAX;
+    st.mtp_attn.kcache.clear();
+    st.mtp_attn.vcache.clear();
+    st.mtp_attn.pooled.clear();
+    std::memset(st.mtp_attn.tail, 0, sizeof(st.mtp_attn.tail));
+    std::memset(st.mtp_attn.dead, 0, sizeof(st.mtp_attn.dead));
+    st.mtp_attn.dead_set = false;
 }
 
 namespace {
@@ -1384,7 +1390,8 @@ void restore_to_position(ModelImpl& st, const StateSnapshot& base, int64_t accep
 }
 
 std::vector<uint32_t> step_batch(ModelImpl& st, const ModelConfig& cfg, const uint32_t* tokens,
-                                 int64_t B, StateSnapshot* pos_snaps = nullptr) {
+                                 int64_t B, StateSnapshot* pos_snaps = nullptr,
+                                 std::vector<float>* R_all_out = nullptr) {
     const int64_t N = cfg.hidden, HC = cfg.hc_count, HCD = HC * N, LR = cfg.hc_low_rank;
     const int64_t HD = cfg.head_dim, NH = cfg.head_count, NKV = cfg.head_count_kv;
     const int64_t kk = cfg.expert_used;
@@ -1844,6 +1851,7 @@ std::vector<uint32_t> step_batch(ModelImpl& st, const ModelConfig& cfg, const ui
                        inject.data() + (size_t) b * HC, N, HC);
     }
 
+    if (R_all_out) *R_all_out = R;  // final residual per position (MTP anchor)
     hc_read_batch(st, R.data(), st.out_hc_norm, st.out_hc_down, st.out_hc_up, N, HCD, LR, false, B,
                   final_mixed_all.data(), nullptr);
     mvb(st.output, final_mixed_all.data(), logits_all.data());
@@ -1882,6 +1890,252 @@ std::vector<uint32_t> step_batch(ModelImpl& st, const ModelConfig& cfg, const ui
     return preds;
 }
 
+// ---- MTP/NextN draft head (Basalt mtp/forward.cpp semantics) ----
+// One full-attention sub-block. Cell i pairs trunk residual R_i with the
+// embedding of tok_{i+1}, runs at RoPE position i, predicts tok_{i+2}.
+// Draft steps chain on the MTP block's own residual. Own KV cache indexed
+// by cell (overwrite semantics, no rollback). Dense attention (Basalt).
+void mtp_embed(ModelImpl& st, uint32_t tok, float* emb_out, int64_t N) {
+    const uint8_t* row = st.token_embd.data + (size_t) tok * (size_t) row_bytes(st.token_embd.type, N);
+    if (type_supported_by_kernels(st.token_embd.type))
+        dequantize_row(row, st.token_embd.type, N, emb_out);
+    else
+        dequant_row_local(st.token_embd.type, row, N, emb_out);
+}
+
+// Steps 1-5: hidden+embed -> eh_proj -> attn HC read -> K/V append at cell.
+// Optionally returns mixed[N] and the MTP residual R_mtp[HCD] for full step.
+void mtp_kv_append(ModelImpl& st, const ModelConfig& cfg, const float* R_in, uint32_t emb_tok,
+                   int64_t cell, float* mixed_out = nullptr, float* Rmtp_out = nullptr) {
+    const int64_t N = cfg.hidden, HC = cfg.hc_count, HCD = HC * N, LR = cfg.hc_low_rank;
+    const int64_t HD = cfg.head_dim, NKV = cfg.head_count_kv;
+    const float eps = (float) st.eps;
+    const MtpW& mtp = st.mtp;
+    const LayerW& w = mtp.blk;
+    kernels::RopeSpec rope;
+    rope.dim = cfg.rope_dim;
+    for (int i = 0; i < 4; ++i) rope.sections[i] = cfg.rope_sections[i];
+    rope.freq_base = cfg.rope_freq_base;
+
+    std::vector<float> emb((size_t) N), en((size_t) N), concat((size_t) 2 * N), hn_all((size_t) HCD);
+    std::vector<float> Rmtp((size_t) HCD), mixed((size_t) N), inject((size_t) HC);
+    mtp_embed(st, emb_tok, emb.data(), N);
+    kernels::rms_norm(emb.data(), mtp.enorm, en.data(), N, eps);
+    // Hidden branch: ONE rms_norm over the full HC residual (Basalt
+    // record_hidden: cols=HC*N), then per-stream fc_hidden via eh_proj.
+    kernels::rms_norm(R_in, mtp.hnorm, hn_all.data(), HCD, eps);
+    for (int64_t s = 0; s < HC; ++s) {
+        std::memcpy(concat.data(), en.data(), (size_t) N * sizeof(float));
+        std::memcpy(concat.data() + N, hn_all.data() + (size_t) s * N, (size_t) N * sizeof(float));
+        mv(mtp.eh_proj, concat.data(), Rmtp.data() + (size_t) s * N);
+    }
+    hc_read(st, Rmtp.data(), w.hc_attn_norm, w.hc_attn_down_inject, w.hc_attn_up, N, HCD, LR, true,
+            mixed.data(), inject.data());
+    // K/V append at cell (indexed overwrite)
+    std::vector<float> kcur((size_t) NKV * HD), vcur((size_t) NKV * HD);
+    mv(w.attn_k, mixed.data(), kcur.data());
+    mv(w.attn_v, mixed.data(), vcur.data());
+    for (int64_t h = 0; h < NKV; ++h)
+        kernels::rms_norm(kcur.data() + h * HD, w.attn_k_norm, kcur.data() + h * HD, HD, eps);
+    rope_heads(kcur.data(), NKV, HD, cell, rope, st.packed_k);
+    AttnRuntime& ar = st.mtp_attn;
+    const size_t need = (size_t) (cell + 1) * NKV * HD;
+    if (ar.kcache.size() < need) ar.kcache.resize(need, 0.0f);
+    if (ar.vcache.size() < need) ar.vcache.resize(need, 0.0f);
+    std::memcpy(ar.kcache.data() + (size_t) cell * NKV * HD, kcur.data(),
+                (size_t) NKV * HD * sizeof(float));
+    std::memcpy(ar.vcache.data() + (size_t) cell * NKV * HD, vcur.data(),
+                (size_t) NKV * HD * sizeof(float));
+    if (mixed_out) std::memcpy(mixed_out, mixed.data(), (size_t) N * sizeof(float));
+    if (Rmtp_out) std::memcpy(Rmtp_out, Rmtp.data(), (size_t) HCD * sizeof(float));
+    // stashing inject for the full step is handled by mtp_step recomputing
+    // the attn HC read output: we return mixed and let mtp_step redo the
+    // read only when needed — instead, pack inject into Rmtp_out tail is
+    // fragile. mtp_step calls eh+hc_read itself via kv_append outputs:
+    // inject is recovered there by re-running hc_read on Rmtp (cheap,
+    // deterministic) — see mtp_step.
+    (void) inject;
+}
+
+// Full draft step: steps 1-13. Returns argmax draft token; *prob_out gets
+// its softmax probability; R_out receives the MTP residual for chaining.
+uint32_t mtp_step(ModelImpl& st, const ModelConfig& cfg, const float* R_in, uint32_t emb_tok,
+                  int64_t cell, float* R_out, float* prob_out) {
+    const int64_t N = cfg.hidden, HC = cfg.hc_count, HCD = HC * N, LR = cfg.hc_low_rank;
+    const int64_t HD = cfg.head_dim, NH = cfg.head_count, NKV = cfg.head_count_kv;
+    const float eps = (float) st.eps;
+    const MtpW& mtp = st.mtp;
+    const LayerW& w = mtp.blk;
+    kernels::RopeSpec rope;
+    rope.dim = cfg.rope_dim;
+    for (int i = 0; i < 4; ++i) rope.sections[i] = cfg.rope_sections[i];
+    rope.freq_base = cfg.rope_freq_base;
+
+    std::vector<float> mixed((size_t) N), Rmtp((size_t) HCD), inject((size_t) HC);
+    mtp_kv_append(st, cfg, R_in, emb_tok, cell, mixed.data(), Rmtp.data());
+    // Recompute attn inject (kv_append's hc_read also produced it; redoing
+    // the read is deterministic and cheap relative to the block).
+    {
+        std::vector<float> mixed2((size_t) N);
+        hc_read(st, Rmtp.data(), w.hc_attn_norm, w.hc_attn_down_inject, w.hc_attn_up, N, HCD, LR,
+                true, mixed2.data(), inject.data());
+    }
+    // Q + gate
+    std::vector<float> qfull((size_t) NH * 2 * HD), q((size_t) NH * HD);
+    mv(w.attn_q, mixed.data(), qfull.data());
+    for (int64_t h = 0; h < NH; ++h)
+        kernels::rms_norm(qfull.data() + h * 2 * HD, w.attn_q_norm, q.data() + h * HD, HD, eps);
+    rope_heads(q.data(), NH, HD, cell, rope, st.packed_q);
+    // Dense attention over cells 0..cell
+    AttnRuntime& ar = st.mtp_attn;
+    const float scale = 1.0f / std::sqrt((float) HD);
+    std::vector<float> attn_out((size_t) NH * HD, 0.0f), scores;
+    for (int64_t h = 0; h < NH; ++h) {
+        const int64_t kvh = h / (NH / NKV);
+        const float* qh = q.data() + h * HD;
+        scores.assign((size_t) (cell + 1), 0.0f);
+        for (int64_t c = 0; c <= cell; ++c) {
+            const float* kk = ar.kcache.data() + ((size_t) c * NKV + kvh) * HD;
+            float d = 0.0f;
+            for (int64_t i = 0; i < HD; ++i) d += qh[i] * kk[i];
+            scores[(size_t) c] = d * scale;
+        }
+        kernels::softmax(scores.data(), cell + 1);
+        float* oh = attn_out.data() + h * HD;
+        for (int64_t c = 0; c <= cell; ++c) {
+            const float wgt = scores[(size_t) c];
+            if (wgt == 0.0f) continue;
+            const float* vv = ar.vcache.data() + ((size_t) c * NKV + kvh) * HD;
+            for (int64_t i = 0; i < HD; ++i) oh[i] += wgt * vv[i];
+        }
+        const float* gate_h = qfull.data() + h * 2 * HD + HD;
+        for (int64_t i = 0; i < HD; ++i) oh[i] *= sigmoidf(gate_h[i]);
+    }
+    std::vector<float> block_out((size_t) N);
+    mv(w.attn_output, attn_out.data(), block_out.data());
+    hc_combine(Rmtp.data(), block_out.data(), inject.data(), N, HC);
+    // FFN
+    std::vector<float> mixed2((size_t) N), inject2((size_t) HC);
+    hc_read(st, Rmtp.data(), w.hc_ffn_norm, w.hc_ffn_down_inject, w.hc_ffn_up, N, HCD, LR, true,
+            mixed2.data(), inject2.data());
+    std::fill(block_out.begin(), block_out.end(), 0.0f);
+    mv(w.ffn_gate_inp, mixed2.data(), st.logits256.data());
+    {
+        float mx = st.logits256[0];
+        for (int64_t e = 1; e < cfg.expert_count; ++e) mx = std::max(mx, st.logits256[(size_t) e]);
+        double sum = 0.0;
+        for (int64_t e = 0; e < cfg.expert_count; ++e) {
+            const double p = std::exp((double) st.logits256[(size_t) e] - (double) mx);
+            st.probs256[(size_t) e] = (float) p;
+            sum += p;
+        }
+        for (int64_t e = 0; e < cfg.expert_count; ++e)
+            st.probs256[(size_t) e] = (float) ((double) st.probs256[(size_t) e] / sum);
+    }
+    const int64_t kk = cfg.expert_used;
+    int ids[64];
+    float wts[64];
+    {
+        std::vector<char> taken((size_t) cfg.expert_count, 0);
+        for (int64_t i = 0; i < kk; ++i) {
+            float bv = -INFINITY;
+            int bi = (int) cfg.expert_count;
+            for (int64_t e = 0; e < cfg.expert_count; ++e) {
+                if (taken[(size_t) e]) continue;
+                const float pe = st.probs256[(size_t) e];
+                if (pe > bv) { bv = pe; bi = (int) e; }
+            }
+            ids[i] = bi;
+            wts[i] = bv;
+            taken[(size_t) bi] = 1;
+        }
+    }
+    double wsum = 0.0;
+    for (int64_t i = 0; i < kk; ++i) wsum += (double) wts[i];
+    const double wsc = std::max(wsum, 6.103515625e-05);
+    const int64_t rows_per = w.ffn_gate_exps.rows();
+    const int64_t ffn = cfg.expert_ffn;
+    for (int64_t i = 0; i < kk; ++i) {
+        const int e = ids[i];
+        const float wgt = (float) ((double) wts[i] / wsc);
+        const uint8_t* gbase = w.ffn_gate_exps.data + (size_t) e * (size_t) rows_per *
+                                                           (size_t) row_bytes(w.ffn_gate_exps.type, N);
+        const uint8_t* ubase = w.ffn_up_exps.data + (size_t) e * (size_t) rows_per *
+                                                       (size_t) row_bytes(w.ffn_up_exps.type, N);
+        const uint8_t* dbase = w.ffn_down_exps.data + (size_t) e * (size_t) w.ffn_down_exps.rows() *
+                                                         (size_t) row_bytes(w.ffn_down_exps.type, ffn);
+        mv_rows(gbase, w.ffn_gate_exps.type, N, 0, ffn, mixed2.data(), st.egate.data());
+        mv_rows(ubase, w.ffn_up_exps.type, N, 0, ffn, mixed2.data(), st.eup.data());
+        kernels::silu_mul(st.egate.data(), st.eup.data(), ffn);
+        mv_rows(dbase, w.ffn_down_exps.type, ffn, 0, N, st.egate.data(), st.edown.data());
+        for (int64_t j = 0; j < N; ++j) block_out[(size_t) j] += wgt * st.edown[(size_t) j];
+    }
+    mv(w.ffn_gate_shexp, mixed2.data(), st.sgate.data());
+    mv(w.ffn_up_shexp, mixed2.data(), st.sup.data());
+    kernels::silu_mul(st.sgate.data(), st.sup.data(), cfg.shared_expert_ffn);
+    mv(w.ffn_down_shexp, st.sgate.data(), st.sdown.data());
+    {
+        double sg = 0.0;
+        for (int64_t j = 0; j < N; ++j) sg += (double) w.ffn_gate_inp_shexp[j] * (double) mixed2[(size_t) j];
+        const float sgw = sigmoidf((float) sg);
+        for (int64_t j = 0; j < N; ++j) block_out[(size_t) j] += sgw * st.sdown[(size_t) j];
+    }
+    hc_combine(Rmtp.data(), block_out.data(), inject2.data(), N, HC);
+    std::memcpy(R_out, Rmtp.data(), (size_t) HCD * sizeof(float));
+    // Final mixer (no inject) + shared head
+    std::vector<float> sample((size_t) N);
+    hc_read(st, Rmtp.data(), mtp.hc_head_norm, mtp.hc_head_down, mtp.hc_head_up, N, HCD, LR, false,
+            sample.data(), nullptr);
+    mv(st.output, sample.data(), st.logits_vocab.data());
+    uint32_t best = 0;
+    float bv = st.logits_vocab[0];
+    for (uint32_t i = 1; i < st.vocab; ++i)
+        if (st.logits_vocab[i] > bv) { bv = st.logits_vocab[i]; best = i; }
+    if (prob_out) {
+        double mx = bv, sum = 0.0;
+        for (uint32_t i = 0; i < st.vocab; ++i) sum += std::exp((double) st.logits_vocab[i] - mx);
+        *prob_out = (float) (1.0 / sum);
+    }
+    if (std::getenv("SM89_MTP_DEBUG")) {
+        std::fprintf(stderr, "mtp cell=%lld emb=%u argmax=%u prob=%.4f |mixed|=%.3f |sample|=%.3f top=%.3f\n",
+                     (long long) cell, emb_tok, best, prob_out ? *prob_out : 0.0f,
+                     vec_norm(mixed.data(), N), vec_norm(sample.data(), N), (double) bv);
+    }
+    return best;
+}
+
+double mtp_draft_acc_bin(float p) {
+    if (p < 0.3f) return 0.12;
+    if (p < 0.5f) return 0.32;
+    if (p < 0.7f) return 0.50;
+    if (p < 0.8f) return 0.64;
+    if (p < 0.9f) return 0.75;
+    if (p < 0.95f) return 0.85;
+    if (p < 0.99f) return 0.93;
+    return 0.99;
+}
+
+// draft chain: step0 (R_anchor, anchor_next_tok) at cell0, then chain on
+// own residual. Keeps draft j iff cumprod acc >= th. Returns kept count.
+int64_t mtp_draft_chain(ModelImpl& st, const ModelConfig& cfg, const float* R_anchor,
+                        uint32_t anchor_next_tok, int64_t cell0, int64_t max_drafts, double th,
+                        uint32_t* drafts) {
+    const int64_t HCD = cfg.hc_count * cfg.hidden;
+    std::vector<float> Rcur(R_anchor, R_anchor + HCD), Rnext((size_t) HCD);
+    double cum = 1.0;
+    int64_t kept = 0;
+    for (int64_t j = 0; j < max_drafts; ++j) {
+        const uint32_t emb_tok = (j == 0) ? anchor_next_tok : drafts[j - 1];
+        float prob = 0.0f;
+        uint32_t d = mtp_step(st, cfg, Rcur.data(), emb_tok, cell0 + j, Rnext.data(), &prob);
+        cum *= mtp_draft_acc_bin(prob);
+        if (cum < th) break;
+        drafts[kept++] = d;
+        Rcur = Rnext;
+    }
+    return kept;
+}
+
 }  // namespace
 
 std::vector<uint32_t> Model::generate(const std::vector<uint32_t>& prompt, int max_new,
@@ -1899,6 +2153,13 @@ std::vector<uint32_t> Model::generate(const std::vector<uint32_t>& prompt, int m
     if (const char* e = std::getenv("SM89_ROUTE_FROM_POS"))
         st.route_from_pos = std::atoll(e);  // diagnostic override (oracle parity)
     uint32_t next = 0;
+    static const int64_t mtp_d = [] {
+        const char* e = std::getenv("SM89_MTP_DRAFT");
+        return e ? (int64_t) std::atoll(e) : 0;
+    }();
+    const bool mtp_on = mtp_d > 0 && st.mtp.present;
+    std::vector<float> mtp_R_anchor;
+    bool have_mtp_anchor = false;
     {
         static const int64_t batch_prefill = [] {
             const char* e = std::getenv("SM89_BATCH_PREFILL");
@@ -1910,14 +2171,33 @@ std::vector<uint32_t> Model::generate(const std::vector<uint32_t>& prompt, int m
                 for (int64_t k = 0; k < chunk; ++k)
                     if (prompt[i + (size_t) k] >= st.vocab)
                         throw std::runtime_error("model: prompt token out of vocab");
-                std::vector<uint32_t> preds = step_batch(st, cfg_, prompt.data() + i, chunk);
+                std::vector<float> R_all;
+                std::vector<uint32_t> preds =
+                    step_batch(st, cfg_, prompt.data() + i, chunk, nullptr, mtp_on ? &R_all : nullptr);
                 next = preds.back();
+                if (mtp_on) {
+                    const int64_t HCD = cfg_.hc_count * cfg_.hidden;
+                    for (int64_t b = 0; b < chunk; ++b) {
+                        const uint32_t emb_tok =
+                            (i + (size_t) b + 1 < prompt.size()) ? prompt[i + (size_t) b + 1] : preds[(size_t) b];
+                        mtp_kv_append(st, cfg_, R_all.data() + (size_t) b * HCD, emb_tok,
+                                      (int64_t) i + b);
+                    }
+                    mtp_R_anchor.assign(R_all.end() - HCD, R_all.end());
+                    have_mtp_anchor = true;
+                }
                 i += (size_t) chunk;
             }
         } else {
-            for (uint32_t tok : prompt) {
+            for (size_t pi = 0; pi < prompt.size(); ++pi) {
+                const uint32_t tok = prompt[pi];
                 if (tok >= st.vocab) throw std::runtime_error("model: prompt token out of vocab");
                 next = step_token(st, cfg_, tok);
+                if (mtp_on) {
+                    mtp_kv_append(st, cfg_, st.R.data(), next, (int64_t) pi);
+                    mtp_R_anchor = st.R;
+                    have_mtp_anchor = true;
+                }
             }
         }
     }
@@ -1928,6 +2208,64 @@ std::vector<uint32_t> Model::generate(const std::vector<uint32_t>& prompt, int m
         return e ? (int64_t) std::atoll(e) : 0;
     }();
     static const bool batch_decode = std::getenv("SM89_BATCH_DECODE") != nullptr;
+    if (mtp_on && have_mtp_anchor) {
+        // MTP speculative decode: neural draft (blk.40) + trunk verify.
+        out.push_back(next);
+        if (on_token) on_token(next);
+        if (next == cfg_.eos_id) return out;
+        uint32_t cur = next;
+        int64_t p = st.pos;  // next position to feed
+        const int64_t HCD = cfg_.hc_count * cfg_.hidden;
+        bool stop = false;
+        while ((int64_t) out.size() < max_new && !stop) {
+            uint32_t drafts_buf[16];
+            static const double mtp_th = [] {
+                const char* e = std::getenv("SM89_MTP_TH");
+                return e ? std::atof(e) : 0.35;
+            }();
+            const int64_t kept = mtp_draft_chain(st, cfg_, mtp_R_anchor.data(), cur, p - 1, mtp_d,
+                                                 mtp_th, drafts_buf);
+            const int64_t remaining = (int64_t) max_new - (int64_t) out.size();
+            int64_t d = std::min<int64_t>({kept, mtp_d, remaining - 1});
+            if (d < 0) d = 0;
+            StateSnapshot snap = save_snapshot(st, false);
+            std::vector<uint32_t> inputs;
+            inputs.push_back(cur);
+            for (int64_t i = 0; i < d; ++i) inputs.push_back(drafts_buf[(size_t) i]);
+            std::vector<float> R_all;
+            std::vector<uint32_t> preds =
+                step_batch(st, cfg_, inputs.data(), (int64_t) inputs.size(), &snap, &R_all);
+            int64_t accepted = 0;
+            while (accepted < d && preds[(size_t) accepted] == drafts_buf[(size_t) accepted]) ++accepted;
+            const uint32_t bonus = preds[(size_t) accepted];
+            if (std::getenv("SM89_SPEC_DEBUG")) {
+                std::fprintf(stderr, "mtp round out=%zu cur=%u kept=%lld d=%lld drafts=", out.size(), cur,
+                             (long long) kept, (long long) d);
+                for (int64_t i2 = 0; i2 < kept; ++i2) std::fprintf(stderr, "%u,", drafts_buf[(size_t) i2]);
+                std::fprintf(stderr, " preds=");
+                for (uint32_t t : preds) std::fprintf(stderr, "%u,", t);
+                std::fprintf(stderr, " accepted=%lld bonus=%u\n", (long long) accepted, bonus);
+            }
+            if (accepted < d) restore_to_position(st, snap, accepted + 1);
+            // MTP KV catch-up for fed cells p..p+accepted-1 (chain cells
+            // beyond are overwritten next round by position).
+            for (int64_t b = 0; b < accepted; ++b)
+                mtp_kv_append(st, cfg_, R_all.data() + (size_t) b * HCD, inputs[(size_t) b + 1], p + b);
+            std::vector<uint32_t> emit;
+            for (int64_t i = 0; i < accepted; ++i) emit.push_back(drafts_buf[(size_t) i]);
+            emit.push_back(bonus);
+            for (uint32_t t : emit) {
+                out.push_back(t);
+                if (on_token) on_token(t);
+                if (t == cfg_.eos_id) { stop = true; break; }
+            }
+            mtp_R_anchor.assign(R_all.begin() + (size_t) accepted * HCD,
+                                R_all.begin() + (size_t) (accepted + 1) * HCD);
+            p += accepted + 1;
+            cur = bonus;
+        }
+        return out;
+    }
     if (spec_d > 0) {
         // Speculative verification (Phase 4): n-gram draft + batched
         // verify via step_batch; rollback = snapshot restore + B=1 replay
