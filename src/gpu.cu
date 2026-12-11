@@ -87,6 +87,89 @@ __global__ void matvec_q8_0_kernel(const uint8_t* __restrict__ W,
     if (lane == 0) y[(size_t)bb * rows + row] = acc;
 }
 
+// Large-batch Q8_0: one warp per row, weight bytes loaded once per block
+// into registers and reused for every batch element (prefill B=64).
+template <int NB>
+__global__ void matvec_q8_0_loopb_kernel(const uint8_t* __restrict__ W,
+                                         const float* __restrict__ x,
+                                         float* __restrict__ y,
+                                         int rows, int cols, int row_bytes) {
+    const int lane = threadIdx.x & 31;
+    const int warp = (blockIdx.x * (blockDim.x >> 5)) + (threadIdx.x >> 5);
+    if (warp >= rows) return;
+    const uint8_t* wrow = W + (size_t)warp * row_bytes;
+    float acc[NB];
+    #pragma unroll
+    for (int bb = 0; bb < NB; ++bb) acc[bb] = 0.0f;
+    const int nb = cols >> 5;
+#pragma unroll 4
+    for (int b = 0; b < nb; ++b) {
+        const uint8_t* blk = wrow + (size_t)b * 34;
+        const float d = __half2float(*reinterpret_cast<const __half*>(blk));
+        const int8_t q = __ldg(((const int8_t*)blk) + 2 + lane);
+        const float dq = d * (float)q;
+        #pragma unroll
+        for (int bb = 0; bb < NB; ++bb)
+            acc[bb] = fmaf(dq, __ldg(x + (size_t)bb * cols + b * 32 + lane), acc[bb]);
+    }
+    #pragma unroll
+    for (int bb = 0; bb < NB; ++bb) {
+        float v = warp_reduce_sum(acc[bb]);
+        if (lane == 0) y[(size_t)bb * rows + warp] = v;
+    }
+}
+
+// Large-batch Q6_K: one warp per row; per 256-block the lane's 8 decoded
+// values are computed once and reused across the batch.
+template <int NB>
+__global__ void matvec_q6_k_loopb_kernel(const uint8_t* __restrict__ W,
+                                         const float* __restrict__ x,
+                                         float* __restrict__ y,
+                                         int rows, int cols, int row_bytes) {
+    const int lane = threadIdx.x & 31;
+    const int warp = (blockIdx.x * (blockDim.x >> 5)) + (threadIdx.x >> 5);
+    if (warp >= rows) return;
+    const uint8_t* wrow = W + (size_t)warp * row_bytes;
+    float acc[NB];
+    #pragma unroll
+    for (int bb = 0; bb < NB; ++bb) acc[bb] = 0.0f;
+    const int nb = cols >> 8;
+    for (int b = 0; b < nb; ++b) {
+        const uint8_t* blk = wrow + (size_t)b * 210;
+        uint16_t dbits;
+        if (lane == 0) __builtin_memcpy(&dbits, blk + 208, 2);
+        dbits = (uint16_t)__shfl_sync(0xffffffffu, (int)dbits, 0);
+        const float d = f16_to_f32_dev(dbits);
+        const uint8_t* ql = blk;
+        const uint8_t* qh = blk + 128;
+        const int8_t* sc = (const int8_t*)(blk + 192);
+        float val[8];
+        #pragma unroll
+        for (int it = 0; it < 8; ++it) {
+            const int p = it * 32 + lane;
+            const int chunk = p >> 5, within = p & 31;
+            const int a = chunk >> 2, rem = chunk & 3;
+            const int s = rem >> 1, hi = rem & 1;
+            const int qlc = (ql[a * 64 + hi * 32 + within] >> (4 * s)) & 0xF;
+            const int qhc = (qh[a * 32 + within] >> (2 * (chunk & 3))) & 0x3;
+            val[it] = (float) ((qlc | (qhc << 4)) - 32) * (float) sc[p >> 4] * d;
+        }
+        #pragma unroll
+        for (int bb = 0; bb < NB; ++bb) {
+            const float* xi = x + (size_t)bb * cols + b * 256;
+            float v = acc[bb];
+            #pragma unroll
+            for (int it = 0; it < 8; ++it) v = fmaf(val[it], __ldg(xi + it * 32 + lane), v);
+            acc[bb] = v;
+        }
+    }
+    #pragma unroll
+    for (int bb = 0; bb < NB; ++bb) {
+        float v = warp_reduce_sum(acc[bb]);
+        if (lane == 0) y[(size_t)bb * rows + warp] = v;
+    }
+}
+
 // Block-per-row Q8_0 for small row counts (e.g. 260x8192): 8 warps share a
 // row (256-wide stride), reducing sequential latency vs warp-per-row.
 __global__ void matvec_q8_0_block_kernel(const uint8_t* __restrict__ W,
@@ -572,7 +655,33 @@ static bool matvec_gpu_impl(uint32_t type, const uint8_t* w, int64_t rows, int64
     auto t2 = clk::now();
     const int warps_per_block = 8;
     const int grid = (int)((rows * nbatch + warps_per_block - 1) / warps_per_block);
-    if (type == 8) {
+    bool launched = false;
+    if (nbatch >= 16 && (type == 8 || type == 14)) {
+        const int grid_row = (int)((rows + warps_per_block - 1) / warps_per_block);
+        auto launch_t = [&](auto fn) {
+            fn<<<grid_row, warps_per_block * 32>>>((const uint8_t*)dev_w, (const float*)st.xbuf,
+                                                   (float*)st.ybuf, (int)rows, (int)cols, rb);
+        };
+        if (type == 8) {
+            switch (nbatch) {
+                case 16: launch_t(matvec_q8_0_loopb_kernel<16>); break;
+                case 32: launch_t(matvec_q8_0_loopb_kernel<32>); break;
+                case 64: launch_t(matvec_q8_0_loopb_kernel<64>); break;
+                default: break;
+            }
+        } else {
+            switch (nbatch) {
+                case 16: launch_t(matvec_q6_k_loopb_kernel<16>); break;
+                case 32: launch_t(matvec_q6_k_loopb_kernel<32>); break;
+                case 64: launch_t(matvec_q6_k_loopb_kernel<64>); break;
+                default: break;
+            }
+        }
+        launched = (nbatch == 16 || nbatch == 32 || nbatch == 64);
+    }
+    if (launched) {
+        // fall through to copies below
+    } else if (type == 8) {
         if (rows < 2048) {
             matvec_q8_0_block_kernel<<<(int)(rows * nbatch), 256>>>(
                 (const uint8_t*)dev_w, (const float*)st.xbuf, (float*)st.ybuf,
