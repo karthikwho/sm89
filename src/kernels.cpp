@@ -1403,9 +1403,14 @@ bool experts_matvec_flat(uint32_t type, const uint8_t* base, uint64_t expert_str
                                          x_group_stride_elems, y, gpu_upload))
             return true;
         // Split execution: resident entries on GPU (async), cold on CPU.
-        // Only for large entry counts (batch mode): per-call launch+finish
-        // overhead (~60us) exceeds savings for single-token kk=8 calls.
-        if (n_exp >= 32) {
+        // Default only for large entry counts (batch mode): per-call
+        // launch+finish overhead (~60us) measured to exceed savings for
+        // single-token kk=8 calls. SM89_SPLIT_MIN overrides (experiments).
+        static const int64_t split_min = [] {
+            const char* e = std::getenv("SM89_SPLIT_MIN");
+            return e ? (int64_t) std::atoll(e) : (int64_t) 32;
+        }();
+        if (n_exp >= split_min) {
             uint64_t per_block = 0;
             const uint64_t bpb = block_bytes(type, &per_block);
             const size_t rb = (size_t) bpb * (size_t) ((uint64_t) cols / per_block);
