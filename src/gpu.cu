@@ -241,6 +241,53 @@ __global__ void matvec_q6_k_kernel(const uint8_t* __restrict__ W,
     if (lane == 0) y[(size_t)bb * rows + row] = acc;
 }
 
+// Tall Q6_K matvec (lm_head): lane owns 8 consecutive elems (one 16-elem
+// sub-block scale), packed uint64 loads for ql/qh, scale applied once per
+// lane-chunk. Different summation order than matvec_q6_k_kernel (env-gated
+// SM89_LMHEAD_FAST); nbatch must be 1.
+__global__ void matvec_q6_k_fast_kernel(const uint8_t* __restrict__ W,
+                                        const float* __restrict__ x,
+                                        float* __restrict__ y,
+                                        int rows, int cols, int row_bytes) {
+    const int lane = threadIdx.x & 31;
+    const int warp = (blockIdx.x * (blockDim.x >> 5)) + (threadIdx.x >> 5);
+    const int row = warp;
+    if (row >= rows) return;
+    const uint8_t* wrow = W + (size_t) row * row_bytes;
+    const int chunk = lane >> 2;          // 32-elem chunk index 0..7
+    const int a = chunk >> 2;
+    const int hi = chunk & 1;
+    const int s = (chunk >> 1) & 1;
+    const int within8 = (lane & 3) * 8;
+    float acc = 0.0f;
+    const int nb = cols >> 8;
+    for (int b = 0; b < nb; ++b) {
+        const uint8_t* blk = wrow + (size_t) b * 210;
+        uint16_t dbits;
+        __builtin_memcpy(&dbits, blk + 208, 2);
+        const float d = f16_to_f32_dev(dbits);
+        const uint8_t* ql = blk;
+        const uint8_t* qh = blk + 128;
+        const int8_t* sc = (const int8_t*) (blk + 192);
+        uint64_t ql64, qh64;
+        __builtin_memcpy(&ql64, ql + a * 64 + hi * 32 + within8, 8);
+        __builtin_memcpy(&qh64, qh + a * 32 + within8, 8);
+        const int sh = 2 * (chunk & 3);
+        float sub = 0.0f;
+        #pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            uint32_t byte = (uint32_t) (ql64 >> (8 * e)) & 0xFFu;
+            int qlc = s ? (int) (byte >> 4) : (int) (byte & 0xF);
+            const int qhc = (int) (((qh64 >> (8 * e)) & 0xFFu) >> sh) & 0x3;
+            const float cv = (float) ((qlc | (qhc << 4)) - 32);
+            sub = fmaf(cv, x[b * 256 + lane * 8 + e], sub);
+        }
+        acc += sub * ((float) sc[lane >> 1] * d);
+    }
+    acc = warp_reduce_sum(acc);
+    if (lane == 0) y[row] = acc;
+}
+
 // y[row] = dot(W_row, x), IQ4_XS packed weights, float activations.
 __global__ void matvec_iq4_xs_kernel(const uint8_t* __restrict__ W,
                                      const float* __restrict__ x,
@@ -886,9 +933,19 @@ static bool matvec_gpu_impl(uint32_t type, const uint8_t* w, int64_t rows, int64
                 (int)rows, (int)cols, rb, (int)nbatch);
         }
     } else if (type == 14) {
-        matvec_q6_k_kernel<<<grid, warps_per_block * 32>>>(
-            (const uint8_t*)dev_w, (const float*)st.xbuf, (float*)st.ybuf,
-            (int)rows, (int)cols, rb, (int)nbatch);
+        static const bool lmhead_fast = [] {
+            const char* e = std::getenv("SM89_LMHEAD_FAST");
+            return e && e[0] == '1';
+        }();
+        if (lmhead_fast && nbatch == 1 && rows >= 4096) {
+            matvec_q6_k_fast_kernel<<<grid, warps_per_block * 32>>>(
+                (const uint8_t*)dev_w, (const float*)st.xbuf, (float*)st.ybuf,
+                (int)rows, (int)cols, rb);
+        } else {
+            matvec_q6_k_kernel<<<grid, warps_per_block * 32>>>(
+                (const uint8_t*)dev_w, (const float*)st.xbuf, (float*)st.ybuf,
+                (int)rows, (int)cols, rb, (int)nbatch);
+        }
     } else if (type == 23) {
         matvec_iq4_xs_kernel<<<grid, warps_per_block * 32>>>(
             (const uint8_t*)dev_w, (const float*)st.xbuf, (float*)st.ybuf,
