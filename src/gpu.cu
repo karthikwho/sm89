@@ -926,6 +926,81 @@ bool sm89_gpu_matvec_batch(uint32_t type, const uint8_t* w, int64_t rows, int64_
     return matvec_gpu_impl(type, w, rows, cols, x_batch, y_batch, n_batch);
 }
 
+// One x upload + K launches + one sync for K dense projections of the same
+// activation. Mirrors the nbatch==1 kernel choices in matvec_gpu_impl.
+bool sm89_gpu_matvec_multi(const GpuMvEntry* entries, int64_t n, int64_t cols,
+                           const float* x) {
+    GpuState& st = state();
+    if (!st.ok || n <= 0 || n > 64 || cols <= 0 || x == nullptr) return false;
+    std::vector<void*> devs((size_t) n);
+    std::vector<int> rbs((size_t) n);
+    int64_t total_rows = 0;
+    for (int64_t i = 0; i < n; ++i) {
+        const GpuMvEntry& e = entries[i];
+        if ((e.type != 8 && e.type != 14) || e.rows <= 0 || e.w == nullptr || e.y == nullptr)
+            return false;
+        const int rb = row_bytes_for(e.type, cols);
+        if (rb <= 0) return false;
+        rbs[(size_t) i] = rb;
+        if (!upload(e.w, (size_t) e.rows * rb, e.type, false, &devs[(size_t) i])) return false;
+        total_rows += e.rows;
+    }
+    if (!ensure_buffer(&st.xbuf, &st.xcap, (size_t) cols * sizeof(float))) return false;
+    if (!ensure_buffer(&st.ybuf, &st.ycap, (size_t) total_rows * sizeof(float))) return false;
+    const bool use_pin =
+        ensure_pinned(&st.pxbuf, &st.pxcap, (size_t) cols * sizeof(float)) &&
+        ensure_pinned(&st.pybuf, &st.pycap, (size_t) total_rows * sizeof(float));
+    if (use_pin) std::memcpy(st.pxbuf, x, (size_t) cols * sizeof(float));
+    GPU_CHECK(cudaMemcpyAsync(st.xbuf, use_pin ? st.pxbuf : (const void*) x,
+                              (size_t) cols * sizeof(float), cudaMemcpyHostToDevice, 0));
+    const int warps_per_block = 8;
+    int64_t off = 0;
+    for (int64_t i = 0; i < n; ++i) {
+        const GpuMvEntry& e = entries[i];
+        const int rb = rbs[(size_t) i];
+        float* yoff = (float*) st.ybuf + off;
+        const int grid = (int) ((e.rows + warps_per_block - 1) / warps_per_block);
+        if (e.type == 8) {
+            if (e.rows < 2048) {
+                matvec_q8_0_block_kernel<<<(int) e.rows, 256>>>(
+                    (const uint8_t*) devs[(size_t) i], (const float*) st.xbuf, yoff,
+                    (int) e.rows, (int) cols, rb, 1);
+            } else {
+                matvec_q8_0_kernel<<<grid, warps_per_block * 32>>>(
+                    (const uint8_t*) devs[(size_t) i], (const float*) st.xbuf, yoff,
+                    (int) e.rows, (int) cols, rb, 1);
+            }
+        } else {
+            matvec_q6_k_kernel<<<grid, warps_per_block * 32>>>(
+                (const uint8_t*) devs[(size_t) i], (const float*) st.xbuf, yoff,
+                (int) e.rows, (int) cols, rb, 1);
+        }
+        off += e.rows;
+    }
+    if (cudaGetLastError() != cudaSuccess) return false;
+    if (use_pin) {
+        GPU_CHECK(cudaMemcpyAsync(st.pybuf, st.ybuf, (size_t) total_rows * sizeof(float),
+                                  cudaMemcpyDeviceToHost, 0));
+        GPU_CHECK(cudaStreamSynchronize(0));
+        off = 0;
+        for (int64_t i = 0; i < n; ++i) {
+            std::memcpy(entries[i].y, (const float*) st.pybuf + off,
+                        (size_t) entries[i].rows * sizeof(float));
+            off += entries[i].rows;
+        }
+    } else {
+        off = 0;
+        for (int64_t i = 0; i < n; ++i) {
+            GPU_CHECK(cudaMemcpyAsync(entries[i].y, (float*) st.ybuf + off,
+                                      (size_t) entries[i].rows * sizeof(float),
+                                      cudaMemcpyDeviceToHost, 0));
+            off += entries[i].rows;
+        }
+        GPU_CHECK(cudaStreamSynchronize(0));
+    }
+    return true;
+}
+
 // ---- GPU KV cache + attention (step_batch) ----
 __device__ inline float kv_dequant(const uint8_t* block, int i) {
     const uint8_t* blk = block + (i >> 5) * 34;

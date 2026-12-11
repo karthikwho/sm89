@@ -17,6 +17,20 @@ bool sm89_gpu_matvec(uint32_t type, const uint8_t* w, int64_t rows, int64_t cols
 bool sm89_gpu_matvec_batch(uint32_t type, const uint8_t* w, int64_t rows, int64_t cols,
                            const float* x_batch, int64_t n_batch, float* y_batch);
 
+// Multi-projection dense matvec: y_i = W_i * x for all entries, sharing one
+// x upload and one host sync (sequential decode issues several projections
+// of the same activation per layer; one round-trip each dominated). All
+// entries must share `cols`; types restricted to dense Q8_0/Q6_K for now.
+// All-or-nothing: returns false (nothing written) on any unsupported entry.
+struct GpuMvEntry {
+    uint32_t type;
+    const uint8_t* w;
+    int64_t rows;
+    float* y;
+};
+bool sm89_gpu_matvec_multi(const GpuMvEntry* entries, int64_t n, int64_t cols,
+                           const float* x);
+
 // Grouped expert matvec: computes, for each of n_exp experts,
 // y[i] = W_{ids[i]} * x_i where W_e is the rows_per x cols submatrix at
 // base + e * expert_stride_bytes. x_stride_elems == 0 means every expert

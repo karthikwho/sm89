@@ -28,6 +28,7 @@ bool sm89_gpu_matvec_batch(uint32_t, const uint8_t*, int64_t, int64_t, const flo
                            float*) {
     return false;
 }
+bool sm89_gpu_matvec_multi(const GpuMvEntry*, int64_t, int64_t, const float*) { return false; }
 bool sm89_gpu_experts_matvec(uint32_t, const uint8_t*, uint64_t, const int32_t*, int64_t,
                              int64_t, int64_t, const float*, int64_t, float*, bool) {
     return false;

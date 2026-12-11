@@ -229,6 +229,27 @@ void mv_slice(const TensorRef& t, int64_t row0, int64_t nrows, const float* x, f
     mv_rows(t.data, t.type, t.cols(), row0, nrows, x, y);
 }
 
+struct MvOut {
+    const TensorRef* t;
+    float* y;
+};
+// Batch several dense projections of the same x under one GPU upload+sync.
+// Same GPU-offload policy as kernels::matvec (types 8/14, rows*cols >= 2^20
+// per entry); falls back to per-tensor mv() on any mismatch/failure.
+bool mv_multi(const float* x, const MvOut* outs, int64_t n) {
+    bool ok = n > 0 && n <= 16;
+    const int64_t cols = ok ? outs[0].t->cols() : 0;
+    GpuMvEntry entries[16];
+    for (int64_t i = 0; ok && i < n; ++i) {
+        const TensorRef& t = *outs[i].t;
+        if (t.cols() != cols || t.rows() <= 0 || t.rows() * cols < (int64_t(1) << 20)) ok = false;
+        entries[i] = {t.type, t.data, t.rows(), outs[i].y};
+    }
+    if (ok && sm89_gpu_matvec_multi(entries, n, cols, x)) return true;
+    for (int64_t i = 0; i < n; ++i) mv(*outs[i].t, x, outs[i].y);
+    return false;
+}
+
 struct LayerW {
     // HC (both halves)
     const float* hc_attn_norm = nullptr;
@@ -1080,8 +1101,14 @@ uint32_t step_token(ModelImpl& st, const ModelConfig& cfg, uint32_t token) {
             std::fprintf(stderr, "pos%lld L%lld attn_mix |mixed|=%.3f inj0=%.3f R=%.3f\n", (long long) pos,
                          (long long) l, vec_norm(st.mixed.data(), N), st.inject[0], vec_norm(st.R.data(), HCD));
         if (cfg.recurrent_layers[(size_t) l]) {
-            // SSM: fused qkv+gate projection
-            mv(w.attn_qkv_gate, st.mixed.data(), st.qkvz.data());
+            // SSM: fused qkv+gate + beta/alpha projections of `mixed`
+            // (one GPU round-trip when both clear the offload threshold).
+            std::vector<float> ba((size_t) 2 * st.ssm_v);
+            {
+                const MvOut outs[2] = {{&w.attn_qkv_gate, st.qkvz.data()},
+                                       {&w.ssm_beta_alpha, ba.data()}};
+                mv_multi(st.mixed.data(), outs, 2);
+            }
             float* qkv = st.qkvz.data();
             float* z = st.qkvz.data() + st.ssm_channels;
             SsmRuntime& sr = st.ssm[(size_t) l];
@@ -1094,8 +1121,7 @@ uint32_t step_token(ModelImpl& st, const ModelConfig& cfg, uint32_t token) {
             float* v = st.convout.data() + 2 * qk;
             l2_norm_rows(q, st.ssm_k, st.ssm_state, eps);
             l2_norm_rows(k, st.ssm_k, st.ssm_state, eps);
-            std::vector<float> ba((size_t) 2 * st.ssm_v);
-            mv(w.ssm_beta_alpha, st.mixed.data(), ba.data());
+            // ba computed with the qkv projection above.
             for (int64_t h = 0; h < st.ssm_v; ++h) {
                 st.beta[(size_t) h] = sigmoidf(ba[h]);
                 st.gate_log[(size_t) h] = softplusf(ba[st.ssm_v + h] + w.ssm_dt[h]) * w.ssm_a[h];
@@ -1151,8 +1177,12 @@ uint32_t step_token(ModelImpl& st, const ModelConfig& cfg, uint32_t token) {
                 ar.pooled.insert(ar.pooled.end(), pooled_new, pooled_new + st.idx_dim);
             }
             // K, V
-            mv(w.attn_k, st.mixed.data(), st.kcur.data());
-            mv(w.attn_v, st.mixed.data(), st.vcur.data());
+            {
+                const MvOut outs[3] = {{&w.attn_k, st.kcur.data()},
+                                       {&w.attn_v, st.vcur.data()},
+                                       {&w.attn_q, st.qfull.data()}};
+                mv_multi(st.mixed.data(), outs, 3);
+            }
             for (int64_t h = 0; h < NKV; ++h)
                 kernels::rms_norm(st.kcur.data() + h * HD, w.attn_k_norm, st.kcur.data() + h * HD, HD, eps);
             { auto tr = cell_triple(st, pos); rope_heads3(st.kcur.data(), NKV, HD, tr.data(), rope, st.packed_k); }
@@ -1204,7 +1234,7 @@ uint32_t step_token(ModelImpl& st, const ModelConfig& cfg, uint32_t token) {
                 }
             }
             // Q (first half of each head block) + gate (second half)
-            mv(w.attn_q, st.mixed.data(), st.qfull.data());
+            // attn_q computed with the K/V projections above.
             for (int64_t h = 0; h < NH; ++h)
                 kernels::rms_norm(st.qfull.data() + h * 2 * HD, w.attn_q_norm, st.attn_gated.data() + h * HD, HD, eps);
             // attn_gated temporarily holds the normed q (heads x HD contiguous)
@@ -1426,8 +1456,11 @@ uint32_t step_token(ModelImpl& st, const ModelConfig& cfg, uint32_t token) {
             }
             t_add(TA.experts);
             // shared expert, sigmoid scalar gate added plain
-            mv(w.ffn_gate_shexp, st.mixed.data(), st.sgate.data());
-            mv(w.ffn_up_shexp, st.mixed.data(), st.sup.data());
+            {
+                const MvOut outs[2] = {{&w.ffn_gate_shexp, st.sgate.data()},
+                                       {&w.ffn_up_shexp, st.sup.data()}};
+                mv_multi(st.mixed.data(), outs, 2);
+            }
             kernels::silu_mul(st.sgate.data(), st.sup.data(), cfg.shared_expert_ffn);
             mv(w.ffn_down_shexp, st.sgate.data(), st.sdown.data());
             double sg = 0.0;
