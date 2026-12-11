@@ -26,6 +26,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -972,6 +973,24 @@ uint32_t step_token(ModelImpl& st, const ModelConfig& cfg, uint32_t token) {
     for (int i = 0; i < 4; ++i) rope.sections[i] = cfg.rope_sections[i];
     rope.freq_base = cfg.rope_freq_base;
 
+    // SM89_TIMING=1: per-section wall-clock (mixer/router/experts/rest),
+    // printed every 64 tokens. Instrumentation only, no numeric effect.
+    static const bool timing_on = [] {
+        const char* e = std::getenv("SM89_TIMING");
+        return e && e[0] == '1';
+    }();
+    using tclk = std::chrono::steady_clock;
+    struct TimingAcc { double mixer = 0, router = 0, experts = 0, rest = 0; int64_t tokens = 0; };
+    static thread_local TimingAcc TA;
+    tclk::time_point t_mark = timing_on ? tclk::now() : tclk::time_point{};
+    auto t_add = [&](double& acc) {
+        if (timing_on) {
+            const auto n = tclk::now();
+            acc += std::chrono::duration<double, std::milli>(n - t_mark).count();
+            t_mark = n;
+        }
+    };
+
     // embed: hc identical copies of the token row (hc_init)
     {
         if (!vision_embed_row(st, cfg, token, st.emb.data())) {
@@ -985,6 +1004,7 @@ uint32_t step_token(ModelImpl& st, const ModelConfig& cfg, uint32_t token) {
     }
 
     for (int64_t l = 0; l < cfg.block_count; ++l) {
+        t_add(TA.rest);
         LayerW& w = st.layers[(size_t) l];
 
         // ---- PLE (layer 1 only): residual-stack update before this layer's read ----
@@ -1287,6 +1307,7 @@ uint32_t step_token(ModelImpl& st, const ModelConfig& cfg, uint32_t token) {
             std::fprintf(stderr, "pos%lld L%lld after_attn_comb |R|=%.3f\n", (long long) pos, (long long) l,
                          vec_norm(st.R.data(), HCD));
 
+        t_add(TA.mixer);
         // ---- FFN half (MoE) ----
         hc_read(st, st.R.data(), w.hc_ffn_norm, w.hc_ffn_down_inject, w.hc_ffn_up, N, HCD, LR, true,
                 st.mixed.data(), st.inject.data());
@@ -1349,6 +1370,7 @@ uint32_t step_token(ModelImpl& st, const ModelConfig& cfg, uint32_t token) {
                     std::fprintf(dfp, "%s%.9g", i ? "," : "", drop[i] ? 0.0f : (float) ((double) wts[i] / wsc));
                 std::fprintf(dfp, "\n");
             }
+            t_add(TA.router);
             const int64_t rows_per = w.ffn_gate_exps.rows();
             const int64_t ffn = cfg.expert_ffn;
             // Grouped GPU expert path (one launch per matrix for all picked
@@ -1402,6 +1424,7 @@ uint32_t step_token(ModelImpl& st, const ModelConfig& cfg, uint32_t token) {
                     for (int64_t j = 0; j < N; ++j) out[j] += wgt * st.edown[(size_t) j];
                 }
             }
+            t_add(TA.experts);
             // shared expert, sigmoid scalar gate added plain
             mv(w.ffn_gate_shexp, st.mixed.data(), st.sgate.data());
             mv(w.ffn_up_shexp, st.mixed.data(), st.sup.data());
@@ -1461,6 +1484,16 @@ uint32_t step_token(ModelImpl& st, const ModelConfig& cfg, uint32_t token) {
                      (long long) pos, vec_norm(st.final_mixed.data(), N), best, bv, second, bv - sv,
                      st.vocab > 9338 ? st.logits_vocab[9338] : 0.0f,
                      st.vocab > 17163 ? st.logits_vocab[17163] : 0.0f);
+    }
+    if (timing_on) {
+        t_add(TA.rest);
+        ++TA.tokens;
+        if (TA.tokens % 64 == 0) {
+            std::fprintf(stderr,
+                         "sm89-timing tokens=%lld mixer=%.1fms router=%.1fms experts=%.1fms rest=%.1fms\n",
+                         (long long) TA.tokens, TA.mixer, TA.router, TA.experts, TA.rest);
+            TA = TimingAcc{};
+        }
     }
     st.seq.push_back(token);
     st.pos = pos + 1;
