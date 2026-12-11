@@ -815,7 +815,141 @@ float dot_bf16(const uint16_t* w, const float* x, int64_t n) {
     for (int64_t i = 0; i < n; ++i) acc += bf16_to_f32(w[i]) * x[i];
     return acc;
 }
+#if defined(__AVX2__)
+// Float-activation AVX2 dots (Basalt-numerics parity path; replaces the
+// scalar loops below when SM89_FLOAT_ACTS=1 disables the Q8_K integer path).
+float dot_q8_0_f32act_avx2(const uint8_t* w, const float* x, int64_t n) {
+    float acc = 0.0f;
+    const int64_t nb = n / 32;
+    for (int64_t b = 0; b < nb; ++b) {
+        const uint8_t* blk = w + (size_t)b * 34;
+        uint16_t dh;
+        std::memcpy(&dh, blk, 2);
+        const float d = f16_fast(dh);
+        const int8_t* qs = (const int8_t*)(blk + 2);
+        const float* xb = x + b * 32;
+        __m256i wl = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i*)qs));
+        __m256i wh = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i*)(qs + 16)));
+        __m256 p0, p1, p2, p3;
+        epi16_to_ps2(wl, p0, p1);
+        epi16_to_ps2(wh, p2, p3);
+        __m256 vacc = _mm256_fmadd_ps(p0, _mm256_loadu_ps(xb), _mm256_setzero_ps());
+        vacc = _mm256_fmadd_ps(p1, _mm256_loadu_ps(xb + 8), vacc);
+        vacc = _mm256_fmadd_ps(p2, _mm256_loadu_ps(xb + 16), vacc);
+        vacc = _mm256_fmadd_ps(p3, _mm256_loadu_ps(xb + 24), vacc);
+        acc += d * hsum_ps(vacc);
+    }
+    return acc;
+}
+
+float dot_q4_k_f32act_avx2(const uint8_t* w, const float* x, int64_t n, const float* seg_sums) {
+    float acc = 0.0f;
+    const int64_t nb = n / 256;
+    for (int64_t b = 0; b < nb; ++b) {
+        const uint8_t* blk = w + (size_t)b * 144;
+        uint16_t dh, mh;
+        std::memcpy(&dh, blk, 2);
+        std::memcpy(&mh, blk + 2, 2);
+        const float d = f16_fast(dh);
+        const float min = f16_fast(mh);
+        const uint8_t* scales = blk + 4;
+        const uint8_t* q = blk + 16;
+        const float* xb = x + b * 256;
+        int is = 0;
+        for (int j = 0; j < 256; j += 64) {
+            __m256i lo0, lo1, hi0, hi1;
+            unpack_nibbles_32(q, lo0, lo1, hi0, hi1);
+            for (int half = 0; half < 2; ++half) {
+                uint8_t sc, m;
+                scale_min_k4(is, scales, sc, m);
+                __m256i v0 = half == 0 ? lo0 : hi0;
+                __m256i v1 = half == 0 ? lo1 : hi1;
+                __m256 p0, p1, p2, p3;
+                epi16_to_ps2(v0, p0, p1);
+                epi16_to_ps2(v1, p2, p3);
+                const float* xs = xb + j + half * 32;
+                __m256 vacc = _mm256_fmadd_ps(p0, _mm256_loadu_ps(xs), _mm256_setzero_ps());
+                vacc = _mm256_fmadd_ps(p1, _mm256_loadu_ps(xs + 8), vacc);
+                vacc = _mm256_fmadd_ps(p2, _mm256_loadu_ps(xs + 16), vacc);
+                vacc = _mm256_fmadd_ps(p3, _mm256_loadu_ps(xs + 24), vacc);
+                acc += (d * (float)sc) * hsum_ps(vacc) -
+                       (min * (float)m) * seg_sums[(b * 256 + j) / 32 + half];
+                ++is;
+            }
+            q += 32;
+        }
+    }
+    return acc;
+}
+
+float dot_q5_k_f32act_avx2(const uint8_t* w, const float* x, int64_t n, const float* seg_sums) {
+    float acc = 0.0f;
+    const int64_t nb = n / 256;
+    auto bit16 = [](__m256i qhv, uint8_t u) -> __m256i {
+        __m256i t = _mm256_and_si256(qhv, _mm256_set1_epi16((int16_t)u));
+        switch (u) {
+            case 1: return _mm256_slli_epi16(t, 4);
+            case 2: return _mm256_slli_epi16(t, 3);
+            case 4: return _mm256_slli_epi16(t, 2);
+            case 8: return _mm256_slli_epi16(t, 1);
+            case 16: return t;
+            case 32: return _mm256_srli_epi16(t, 1);
+            case 64: return _mm256_srli_epi16(t, 2);
+            default: return _mm256_srli_epi16(t, 3);
+        }
+    };
+    for (int64_t b = 0; b < nb; ++b) {
+        const uint8_t* blk = w + (size_t)b * 176;
+        uint16_t dh, mh;
+        std::memcpy(&dh, blk, 2);
+        std::memcpy(&mh, blk + 2, 2);
+        const float d = f16_fast(dh);
+        const float min = f16_fast(mh);
+        const uint8_t* scales = blk + 4;
+        const uint8_t* qh = blk + 16;
+        const uint8_t* ql = blk + 48;
+        const float* xb = x + b * 256;
+        const __m256i qh0 = _mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i*)qh));
+        const __m256i qh1 = _mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i*)(qh + 16)));
+        int is = 0;
+        for (int j = 0; j < 256; j += 64) {
+            const int grp = j / 64;
+            __m256i lo0, lo1, hi0, hi1;
+            unpack_nibbles_32(ql, lo0, lo1, hi0, hi1);
+            const uint8_t u1 = (uint8_t)(1u << (2 * grp));
+            const uint8_t u2 = (uint8_t)(2u << (2 * grp));
+            const __m256i vlo0 = _mm256_add_epi16(lo0, bit16(qh0, u1));
+            const __m256i vlo1 = _mm256_add_epi16(lo1, bit16(qh1, u1));
+            const __m256i vhi0 = _mm256_add_epi16(hi0, bit16(qh0, u2));
+            const __m256i vhi1 = _mm256_add_epi16(hi1, bit16(qh1, u2));
+            for (int half = 0; half < 2; ++half) {
+                uint8_t sc, m;
+                scale_min_k4(is, scales, sc, m);
+                __m256i v0 = half == 0 ? vlo0 : vhi0;
+                __m256i v1 = half == 0 ? vlo1 : vhi1;
+                __m256 p0, p1, p2, p3;
+                epi16_to_ps2(v0, p0, p1);
+                epi16_to_ps2(v1, p2, p3);
+                const float* xs = xb + j + half * 32;
+                __m256 vacc = _mm256_fmadd_ps(p0, _mm256_loadu_ps(xs), _mm256_setzero_ps());
+                vacc = _mm256_fmadd_ps(p1, _mm256_loadu_ps(xs + 8), vacc);
+                vacc = _mm256_fmadd_ps(p2, _mm256_loadu_ps(xs + 16), vacc);
+                vacc = _mm256_fmadd_ps(p3, _mm256_loadu_ps(xs + 24), vacc);
+                acc += (d * (float)sc) * hsum_ps(vacc) -
+                       (min * (float)m) * seg_sums[(b * 256 + j) / 32 + half];
+                ++is;
+            }
+            ql += 32;
+        }
+    }
+    return acc;
+}
+#endif
+
 float dot_q8_0_f32act(const uint8_t* w, const float* x, int64_t n) {
+#if defined(__AVX2__)
+    if (has_avx2() && has_fma()) return dot_q8_0_f32act_avx2(w, x, n);
+#endif
     float acc = 0.0f;
     const int64_t nb = n / 32;
     for (int64_t b = 0; b < nb; ++b) {
@@ -833,6 +967,9 @@ float dot_q8_0_f32act(const uint8_t* w, const float* x, int64_t n) {
 }
 // seg_sums[k] = sum of x over its k-th 32-wide segment (shared by all rows).
 float dot_q4_k_f32act(const uint8_t* w, const float* x, int64_t n, const float* seg_sums) {
+#if defined(__AVX2__)
+    if (has_avx2() && has_fma()) return dot_q4_k_f32act_avx2(w, x, n, seg_sums);
+#endif
     float acc = 0.0f;
     const int64_t nb = n / 256;
     for (int64_t b = 0; b < nb; ++b) {
@@ -865,6 +1002,9 @@ float dot_q4_k_f32act(const uint8_t* w, const float* x, int64_t n, const float* 
     return acc;
 }
 float dot_q5_k_f32act(const uint8_t* w, const float* x, int64_t n, const float* seg_sums) {
+#if defined(__AVX2__)
+    if (has_avx2() && has_fma()) return dot_q5_k_f32act_avx2(w, x, n, seg_sums);
+#endif
     float acc = 0.0f;
     const int64_t nb = n / 256;
     for (int64_t b = 0; b < nb; ++b) {
