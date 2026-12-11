@@ -346,6 +346,143 @@ __global__ void matvec_qk_kernel(const uint8_t* __restrict__ W,
     if (lane == 0) y[(size_t)bb * rows + row] = acc;
 }
 
+// ---- DP4A grouped experts (Q4_K/Q5_K): Q8_K activations quantized on GPU,
+// weights unpacked to epi8 in registers, __dp4a integer dots. Numerics match
+// the CPU maddubs path (integer-exact segment sums, same float finish). ----
+
+// Per (x-row, 256-block): amax-magnitude scale (signed max element, like the
+// CPU quantize_q8k), int8 activations, per-16 bsums, float scales.
+__global__ void quantize_q8k_kernel(const float* __restrict__ x, int8_t* __restrict__ qact,
+                                    float* __restrict__ scales, int16_t* __restrict__ bsums,
+                                    int cols, int nblocks) {
+    const int blk = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int grp = blk / nblocks;
+    const int sub = blk - grp * nblocks;
+    const float* row = x + (size_t) grp * cols + sub * 256;
+    __shared__ float xv[256];
+    __shared__ int8_t qv[256];
+    __shared__ float red[8];
+    __shared__ float redv[8];
+    const float v = row[tid];
+    xv[tid] = v;
+    // block max |v| and its signed value: warp reduce, then warp 0 over 8 partials
+    float av = fabsf(v);
+    float sv = v;
+    for (int off = 16; off > 0; off >>= 1) {
+        const float o = __shfl_down_sync(0xffffffffu, av, off);
+        const float ov = __shfl_down_sync(0xffffffffu, sv, off);
+        if (o > av) {
+            av = o;
+            sv = ov;
+        }
+    }
+    const int lane = tid & 31, warp = tid >> 5;
+    if (lane == 0) {
+        red[warp] = av;
+        redv[warp] = sv;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float best = red[0], bestv = redv[0];
+        for (int g = 1; g < 8; ++g) {
+            if (red[g] > best) {
+                best = red[g];
+                bestv = redv[g];
+            }
+        }
+        redv[0] = bestv;
+    }
+    __syncthreads();
+    const float mx = redv[0];
+    const float iscale = (mx == 0.0f) ? 0.0f : -127.0f / mx;
+    int q = 0;
+    if (iscale != 0.0f) {
+        q = (int) lrintf(xv[tid] * iscale);
+        q = max(-127, min(127, q));
+    }
+    qv[tid] = (int8_t) q;
+    if (tid == 0) scales[blk] = iscale == 0.0f ? 0.0f : 1.0f / iscale;
+    __syncthreads();
+    if (tid < 16) {
+        int s = 0;
+        for (int i = 0; i < 16; ++i) s += qv[tid * 16 + i];
+        bsums[(size_t) blk * 16 + tid] = (int16_t) s;
+    }
+    // store quantized acts: blk index here is (xrow * nblocks + block)
+    qact[(size_t) blk * 256 + tid] = (int8_t) q;
+}
+
+template <int KIND>
+__global__ void matvec_grouped_dp4a_kernel(const uint8_t* const* __restrict__ ptrs,
+                                           const int8_t* __restrict__ qact,
+                                           const float* __restrict__ ascales,
+                                           const int16_t* __restrict__ bsums,
+                                           float* __restrict__ y,
+                                           int rows_per, int cols, int rb,
+                                           int total_rows, int nblocks_row, int x_group,
+                                           const int32_t* __restrict__ x_idx) {
+    const int lane = threadIdx.x & 31;
+    const int warp = (blockIdx.x * (blockDim.x >> 5)) + (threadIdx.x >> 5);
+    if (warp >= total_rows) return;
+    const int exp = warp / rows_per;
+    const int row = warp - exp * rows_per;
+    const int grp = x_idx ? x_idx[exp] : (x_group > 0 ? exp / x_group : 0);
+    const uint8_t* Wrow = ptrs[exp] + (size_t) row * rb;
+    constexpr int kBlockBytes = (KIND == 13) ? 176 : 144;
+    float acc = 0.0f;
+    const int nb = cols >> 8;
+    for (int b = 0; b < nb; ++b) {
+        const uint8_t* blk = Wrow + (size_t) b * kBlockBytes;
+        const float d = __half2float(*reinterpret_cast<const __half*>(blk));
+        const float min = __half2float(*reinterpret_cast<const __half*>(blk + 2));
+        const uint8_t* scales = blk + 4;
+        const uint8_t* qh = blk + 16;
+        const uint8_t* ql = blk + (KIND == 13 ? 48 : 16);
+        const int8_t* qa = qact + (size_t) grp * cols + b * 256;
+        const float Ad = ascales[grp * nblocks_row + b];
+        const int16_t* bs = bsums + ((size_t) grp * nblocks_row + b) * 16;
+        float acc_sc = 0.0f;  // exact-integer-valued float partials
+        // 64 chunks of 4 elems; lane strides chunks (2 iterations).
+        #pragma unroll
+        for (int chunk = lane; chunk < 64; chunk += 32) {
+            const int seg = chunk >> 3;
+            const int wgrp = seg >> 1;
+            const int half = seg & 1;
+            const int pos4 = (chunk & 7) * 4;
+            uint8_t sc, m;
+            scale_min_k4_dev(seg, scales, sc, m);
+            uint32_t wpack = 0;
+            const uint8_t* qbytes = ql + wgrp * 32 + pos4;
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const uint32_t byte = qbytes[i];
+                uint32_t nib = half ? (byte >> 4) : (byte & 0xF);
+                if constexpr (KIND == 13) {
+                    const int bit = (qh[pos4 + i] >> (2 * wgrp + half)) & 1;
+                    nib += bit ? 16u : 0u;
+                }
+                wpack |= nib << (8 * i);
+            }
+            uint32_t apack;
+            __builtin_memcpy(&apack, qa + chunk * 4, 4);
+            const int32_t seg_dot = __dp4a((int) wpack, (int) apack, 0);
+            acc_sc += (float) ((int32_t) sc * seg_dot);
+        }
+        float sum_m = 0.0f;
+        #pragma unroll
+        for (int seg = 0; seg < 8; ++seg) {
+            uint8_t sc2, m2;
+            scale_min_k4_dev(seg, scales, sc2, m2);
+            (void) sc2;
+            sum_m += (float) m2 * (float) (bs[seg * 2] + bs[seg * 2 + 1]);
+        }
+        const float total_sc = warp_reduce_sum(acc_sc);
+        if (lane == 0) acc += Ad * (d * total_sc - min * sum_m);
+    }
+    if (lane == 0) y[(size_t) exp * rows_per + row] = acc;
+}
+
 __device__ inline float iq_cv_dev(int nib) {
     switch (nib) {
         case 0: return -127.0f; case 1: return -104.0f;
@@ -489,6 +626,12 @@ struct GpuState {
     size_t cntcap = 0;
     void* xidxbuf = nullptr;
     size_t xidxcap = 0;
+    void* qbuf = nullptr;    // DP4A quantized activations (int8)
+    size_t qcap = 0;
+    void* abuf = nullptr;    // DP4A activation scales (float)
+    size_t acap = 0;
+    void* bsumbuf = nullptr;  // DP4A bsums (int16)
+    size_t bsumcap = 0;
     bool split_pending = false;
     int64_t split_nsub = 0, split_rows = 0;
     // Pinned host staging for activations/results: pageable cudaMemcpyAsync
@@ -1007,7 +1150,46 @@ static bool experts_matvec_gpu_impl(uint32_t type, const uint8_t* base,
     const int warps_per_block = 8;
     const int64_t total_rows = n_exp * rows_per;
     const int grid = (int)((total_rows + warps_per_block - 1) / warps_per_block);
-    if (type == 23) {
+    bool dp4a_done = false;
+    // DP4A grouped path measured slower than float kernels in upload mode
+    // (209.9s vs 191.0s warm prefill3600 B=64): upload-bound, quantize launch
+    // adds overhead. Opt-in only (SM89_GPU_DP4A=1) until experts are resident.
+    static const bool dp4a_enabled = [] {
+        const char* e = std::getenv("SM89_GPU_DP4A");
+        return e && e[0] == '1';
+    }();
+    if (dp4a_enabled && (type == 12 || type == 13) && cols % 256 == 0 &&
+        (x_stride_elems == 0 || x_stride_elems == cols)) {
+        const int64_t n_groups = x_stride_elems ? (n_exp + x_group - 1) / x_group : 1;
+        const int64_t nblocks = cols / 256;
+        if (ensure_buffer(&st.qbuf, &st.qcap, (size_t) (n_groups * cols)) &&
+            ensure_buffer(&st.abuf, &st.acap, (size_t) (n_groups * nblocks) * sizeof(float)) &&
+            ensure_buffer(&st.bsumbuf, &st.bsumcap,
+                          (size_t) (n_groups * nblocks * 16) * sizeof(int16_t))) {
+            quantize_q8k_kernel<<<(unsigned) (n_groups * nblocks), 256>>>(
+                (const float*) st.xbuf, (int8_t*) st.qbuf, (float*) st.abuf,
+                (int16_t*) st.bsumbuf, (int) cols, (int) nblocks);
+            // x_stride==0: single shared x row -> all experts map to group 0.
+            const int64_t eff_group = x_stride_elems ? x_group : n_exp;
+            if (type == 13) {
+                matvec_grouped_dp4a_kernel<13><<<grid, warps_per_block * 32>>>(
+                    (const uint8_t* const*) st.pbuf, (const int8_t*) st.qbuf,
+                    (const float*) st.abuf, (const int16_t*) st.bsumbuf, (float*) st.ybuf,
+                    (int) rows_per, (int) cols, rb, (int) total_rows, (int) nblocks, (int) eff_group,
+                    nullptr);
+            } else {
+                matvec_grouped_dp4a_kernel<12><<<grid, warps_per_block * 32>>>(
+                    (const uint8_t* const*) st.pbuf, (const int8_t*) st.qbuf,
+                    (const float*) st.abuf, (const int16_t*) st.bsumbuf, (float*) st.ybuf,
+                    (int) rows_per, (int) cols, rb, (int) total_rows, (int) nblocks, (int) eff_group,
+                    nullptr);
+            }
+            dp4a_done = cudaGetLastError() == cudaSuccess;
+        }
+    }
+    if (dp4a_done) {
+        // fall through to copies below
+    } else if (type == 23) {
         matvec_grouped_kernel<23><<<grid, warps_per_block * 32>>>(
             (const uint8_t* const*)st.pbuf, (const float*)st.xbuf, (float*)st.ybuf,
             (int)rows_per, (int)cols, rb, (int)total_rows, (int)x_stride_elems, (int)x_group, nullptr);

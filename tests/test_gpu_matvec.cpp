@@ -4,6 +4,7 @@
 // shapes large enough to cross the GPU dispatch threshold.
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 
@@ -142,7 +143,56 @@ static void check_batch(uint32_t type, int64_t rows, int64_t cols, size_t row_by
     CHECK(true, name);
 }
 
+static void check_grouped(uint32_t type, int64_t rows_per, int64_t cols, size_t row_bytes,
+                          const char* name) {
+    const int64_t n_exp = 4;
+    const int64_t total_rows = n_exp * rows_per;
+    const uint64_t stride = (uint64_t) rows_per * row_bytes;
+    std::vector<uint8_t> w((size_t) n_exp * stride);
+    for (auto& b : w) b = rnd8();
+    const int64_t per_block = (type == 12 ? 144 : type == 13 ? 176 : 136);
+    for (int64_t r = 0; r < n_exp * rows_per; ++r) {
+        uint8_t* row = w.data() + (size_t) r * row_bytes;
+        for (int64_t b = 0; b < cols / 256; ++b) {
+            uint16_t d = 0x3800, mn = 0x3400;
+            std::memcpy(row + b * per_block, &d, 2);
+            if (type == 12 || type == 13) std::memcpy(row + b * per_block + 2, &mn, 2);
+        }
+    }
+    std::vector<float> x((size_t) cols);
+    for (int64_t i = 0; i < cols; ++i) x[(size_t) i] = (float)(((i * 37) % 101) - 50) / 25.0f;
+    std::vector<float> y((size_t) total_rows);
+    const int32_t ids[4] = {2, 0, 3, 1};
+    sm89::kernels::experts_matvec(type, w.data(), stride, ids, n_exp, rows_per, cols, x.data(), 0,
+                                  y.data());
+    double worst = 0.0;
+    for (int64_t e = 0; e < n_exp; ++e) {
+        for (int64_t r = 0; r < rows_per; ++r) {
+            std::vector<float> refrow((size_t) cols);
+            sm89::dequantize_row(w.data() + (size_t) ids[e] * stride + (size_t) r * row_bytes, type,
+                                 cols, refrow.data());
+            double expv = 0, a = 0;
+            for (int64_t i = 0; i < cols; ++i) {
+                expv += (double) refrow[(size_t) i] * (double) x[(size_t) i];
+                a += std::fabs((double) refrow[(size_t) i] * (double) x[(size_t) i]);
+            }
+            const double got = y[(size_t) e * rows_per + r];
+            const double d = std::fabs(got - expv);
+            if (d > worst) worst = d;
+            if (d > 1e-3 * (1.0 + a)) {
+                std::printf("%s e%lld row%lld got=%.9g exp=%.9g\n", name, (long long) e,
+                            (long long) r, got, expv);
+                CHECK(false, name);
+                return;
+            }
+        }
+    }
+    std::printf("%s: worst_abs_err=%.3g OK\n", name, worst);
+    CHECK(true, name);
+}
+
 int main() {
+    setenv("SM89_GPU_EXPERTS_UPLOAD", "1", 1);
     // Shapes cross the 1M-MAC GPU dispatch threshold.
     check_type(8, 64, 2048, 34 * 64, "Q8_0 gpu matvec");
     check_type(8, 260, 8192, 34 * 256, "Q8_0 tall gpu matvec");
@@ -154,6 +204,9 @@ int main() {
     check_batch(8, 260, 8192, 34 * 256, 3, "Q8_0 tall batch gpu matvec");
     check_batch(14, 64, 2048, 210 * 8, 4, "Q6_K batch gpu matvec");
     check_batch(14, 1024, 2048, 210 * 8, 2, "Q6_K lm_head-shape batch gpu matvec");
+    check_grouped(12, 64, 2048, 144 * 8, "Q4_K grouped experts");
+    check_grouped(13, 2048, 512, 176 * 2, "Q5_K grouped experts");
+    check_grouped(23, 512, 2048, 136 * 8, "IQ4_XS grouped experts");
     std::printf("%d checks, %d failures\n", checks, failures);
     return failures == 0 ? 0 : 1;
 }
