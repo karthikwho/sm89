@@ -1081,6 +1081,37 @@ void matvec(const uint8_t* w, uint32_t type, int64_t rows, int64_t cols,
     });
 }
 
+void matvec_batch(const uint8_t* w, uint32_t type, int64_t rows, int64_t cols,
+                  const float* x_batch, int64_t n_batch, float* y_batch) {
+    if (rows <= 0 || cols <= 0 || n_batch <= 0 || w == nullptr || x_batch == nullptr ||
+        y_batch == nullptr)
+        return;
+    if (n_batch == 1) {
+        matvec(w, type, rows, cols, x_batch, y_batch);
+        return;
+    }
+    uint64_t per_block = 0;
+    const uint64_t bytes_per_block = block_bytes(type, &per_block);
+    if (per_block == 0 || (uint64_t)cols % per_block != 0)
+        throw std::runtime_error("kernels::matvec_batch: cols is not a multiple of the block size");
+    const size_t row_bytes = (size_t)bytes_per_block * (size_t)((uint64_t)cols / per_block);
+
+    std::vector<PreparedInput> preps((size_t)n_batch);
+    for (int64_t b = 0; b < n_batch; ++b)
+        prepare_input(type, x_batch + (size_t)b * (size_t)cols, cols, preps[(size_t)b]);
+
+    parallel_for(rows, rows * cols * n_batch, [&](int64_t r0, int64_t r1) {
+        for (int64_t r = r0; r < r1; ++r) {
+            const uint8_t* row = w + (size_t)r * row_bytes;
+            for (int64_t b = 0; b < n_batch; ++b) {
+                y_batch[(size_t)b * (size_t)rows + (size_t)r] =
+                    dot_row_prepared(type, row, x_batch + (size_t)b * (size_t)cols, cols,
+                                     preps[(size_t)b]);
+            }
+        }
+    });
+}
+
 bool experts_matvec(uint32_t type, const uint8_t* base, uint64_t expert_stride_bytes,
                     const int32_t* ids, int64_t n_exp, int64_t rows_per, int64_t cols,
                     const float* x, int64_t x_stride_elems, float* y) {

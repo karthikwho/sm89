@@ -28,6 +28,15 @@ void softmax(float* x, int64_t n);
 void matvec(const uint8_t* w, uint32_t type, int64_t rows, int64_t cols,
             const float* x, float* y);
 
+// Batched matvec (Phase 4 speculative verification): computes
+// y_batch[b] = W * x_batch[b] for b in [0, n_batch), where x_batch is
+// [n_batch][cols] and y_batch is [n_batch][rows]. Each weight row is read
+// once and dotted against every batch activation (hot in cache), instead
+// of re-reading the matrix per token. Per-row arithmetic is identical to
+// calling matvec() per batch element.
+void matvec_batch(const uint8_t* w, uint32_t type, int64_t rows, int64_t cols,
+                  const float* x_batch, int64_t n_batch, float* y_batch);
+
 // Grouped MoE expert matvec (GPU when enabled, otherwise returns false):
 // for each i in [0, n_exp): y[i*rows_per + r] = dot(W_{ids[i]} row r, x_i),
 // W_e at base + e*expert_stride_bytes. x_stride_elems==0 shares one input
