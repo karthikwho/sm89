@@ -28,6 +28,14 @@ void softmax(float* x, int64_t n);
 void matvec(const uint8_t* w, uint32_t type, int64_t rows, int64_t cols,
             const float* x, float* y);
 
+// Grouped MoE expert matvec (GPU when enabled, otherwise returns false):
+// for each i in [0, n_exp): y[i*rows_per + r] = dot(W_{ids[i]} row r, x_i),
+// W_e at base + e*expert_stride_bytes. x_stride_elems==0 shares one input
+// vector across experts; otherwise expert i reads x + i*x_stride_elems.
+bool experts_matvec(uint32_t type, const uint8_t* base, uint64_t expert_stride_bytes,
+                    const int32_t* ids, int64_t n_exp, int64_t rows_per, int64_t cols,
+                    const float* x, int64_t x_stride_elems, float* y);
+
 // Run fn(begin, end) over a partition of [0, n) on the persistent thread
 // pool (serial when threads==1 or work_elems is below the pool threshold).
 // fn must be safe to call concurrently on disjoint ranges.

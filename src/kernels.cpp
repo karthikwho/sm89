@@ -13,9 +13,24 @@
 #include <mutex>
 #include <stdexcept>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #include "sm89/dequant.hpp"
+#include "sm89/gpu.hpp"
+
+#ifndef USE_CUDA
+// CPU-only build stubs (src/gpu.cu provides the real ones under USE_CUDA).
+bool sm89_gpu_matvec(uint32_t, const uint8_t*, int64_t, int64_t, const float*, float*) {
+    return false;
+}
+bool sm89_gpu_experts_matvec(uint32_t, const uint8_t*, uint64_t, const int32_t*, int64_t,
+                             int64_t, int64_t, const float*, int64_t, float*, bool) {
+    return false;
+}
+bool sm89_gpu_promote_expert(uint32_t, const uint8_t*, uint64_t) { return false; }
+uint64_t sm89_gpu_resident_bytes() { return 0; }
+#endif
 
 namespace sm89::kernels {
 namespace {
@@ -287,6 +302,33 @@ inline float hsum_ps(__m256 v) {
     s = _mm_add_ss(s, _mm_shuffle_ps(s, s, _MM_SHUFFLE(2, 3, 0, 1)));
     return _mm_cvtss_f32(s);
 }
+// AVX2 exp for float32 (Cephes-style range reduction + polynomial, the
+// classic public-domain algorithm). Input clamped to [-80, 80] by callers.
+inline __m256 exp_ps256(__m256 x) {
+    const __m256 log2e = _mm256_set1_ps(1.44269504088896341f);
+    const __m256 ln2_hi = _mm256_set1_ps(0.693359375f);
+    const __m256 ln2_lo = _mm256_set1_ps(-2.12194440e-4f);
+    const __m256 k = _mm256_round_ps(_mm256_mul_ps(x, log2e), _MM_FROUND_TO_NEAREST_INT);
+    __m256 r = _mm256_fnmadd_ps(k, ln2_hi, x);
+    r = _mm256_fnmadd_ps(k, ln2_lo, r);
+    // y = 1 + r + r^2 * P(r), P = c0 + r*(c1 + r*(c2 + r*(c3 + r*c4)))
+    const __m256 c0 = _mm256_set1_ps(1.6666667163e-01f);
+    const __m256 c1 = _mm256_set1_ps(-2.7777778450e-03f);
+    const __m256 c2 = _mm256_set1_ps(6.6137559770e-05f);
+    const __m256 c3 = _mm256_set1_ps(-1.6533902200e-06f);
+    const __m256 c4 = _mm256_set1_ps(4.1381367970e-08f);
+    __m256 p = _mm256_fmadd_ps(c4, r, c3);
+    p = _mm256_fmadd_ps(p, r, c2);
+    p = _mm256_fmadd_ps(p, r, c1);
+    p = _mm256_fmadd_ps(p, r, c0);
+    __m256 y = _mm256_add_ps(r, _mm256_mul_ps(p, _mm256_mul_ps(r, r)));
+    y = _mm256_add_ps(y, _mm256_set1_ps(1.0f));
+    // 2^k
+    __m256i ki = _mm256_cvtps_epi32(k);
+    __m256i pow2n = _mm256_slli_epi32(_mm256_add_epi32(ki, _mm256_set1_epi32(127)), 23);
+    return _mm256_mul_ps(y, _mm256_castsi256_ps(pow2n));
+}
+
 // Convert an epi16x16 vector to 2 float vectors of 8 (low, high halves).
 inline void epi16_to_ps2(__m256i v, __m256& lo, __m256& hi) {
     lo = _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(_mm256_castsi256_si128(v)));
@@ -334,9 +376,14 @@ float dot_q8_0_q8k_avx2(const uint8_t* w, const BlockQ8K* acts, int64_t n) {
 }
 
 float dot_q4_k_q8k_avx2(const uint8_t* w, const BlockQ8K* acts, int64_t n) {
+    // maddubs path (llama.cpp vec_dot style): weights stay epi8 (values
+    // 0..15), activations epi8; _mm256_maddubs_epi16 (unsigned x signed ->
+    // epi16, max |pair| 2*15*127 fits) then madd_epi16 by ones -> epi32.
+    // ~7 vector ops per 32 elems vs ~21 for the epi16-unpack version.
     float acc = 0.0f;
     const int64_t nb = n / 256;
     const __m256i mask0f = _mm256_set1_epi8(0x0F);
+    const __m256i ones16 = _mm256_set1_epi16(1);
     for (int64_t b = 0; b < nb; ++b) {
         const uint8_t* blk = w + (size_t) b * 144;
         uint16_t dh, mh;
@@ -347,32 +394,22 @@ float dot_q4_k_q8k_avx2(const uint8_t* w, const BlockQ8K* acts, int64_t n) {
         const uint8_t* scales = blk + 4;
         const uint8_t* q = blk + 16;
         const BlockQ8K& A = acts[b];
-        // Integer-weighted epi32 accumulation: one horizontal sum per 256-block
-        // instead of one per 32-segment (max |acc| ~2e6, far from overflow).
+        // Integer-weighted epi32 accumulation: one horizontal sum per
+        // 256-block (max |acc| ~4e6, far from overflow).
         __m256i acc_sc = _mm256_setzero_si256();
         float sum_m = 0.0f;
         int is = 0;
         for (int j = 0; j < 256; j += 64) {
-            // Unpack this group's 32 bytes into low/high epi16 nibble vectors.
-            const __m128i q0 = _mm_loadu_si128((const __m128i*) q);
-            const __m128i q1 = _mm_loadu_si128((const __m128i*) (q + 16));
-            const __m256i lo0 = _mm256_cvtepu8_epi16(_mm_and_si128(q0, _mm256_castsi256_si128(mask0f)));
-            const __m256i lo1 = _mm256_cvtepu8_epi16(_mm_and_si128(q1, _mm256_castsi256_si128(mask0f)));
-            const __m256i hi0 = _mm256_cvtepu8_epi16(
-                _mm_and_si128(_mm_srli_epi16(q0, 4), _mm256_castsi256_si128(mask0f)));
-            const __m256i hi1 = _mm256_cvtepu8_epi16(
-                _mm_and_si128(_mm_srli_epi16(q1, 4), _mm256_castsi256_si128(mask0f)));
+            const __m256i qv = _mm256_loadu_si256((const __m256i*) q);
+            const __m256i lo = _mm256_and_si256(qv, mask0f);
+            const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(qv, 4), mask0f);
             for (int half = 0; half < 2; ++half) {
                 uint8_t sc, m;
                 scale_min_k4(is, scales, sc, m);
                 const int seg = (int) (j / 32) + half;
-                const int8_t* aq = A.qs + seg * 32;
-                __m256i al = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i*) aq));
-                __m256i ah = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i*) (aq + 16)));
-                const __m256i vl = half == 0 ? lo0 : hi0;
-                const __m256i vh = half == 0 ? lo1 : hi1;
-                __m256i s = _mm256_add_epi32(_mm256_madd_epi16(vl, al),
-                                             _mm256_madd_epi16(vh, ah));
+                const __m256i aq = _mm256_loadu_si256((const __m256i*) (A.qs + seg * 32));
+                const __m256i wv = half == 0 ? lo : hi;
+                __m256i s = _mm256_madd_epi16(_mm256_maddubs_epi16(wv, aq), ones16);
                 acc_sc = _mm256_add_epi32(acc_sc, _mm256_mullo_epi32(s, _mm256_set1_epi32((int32_t) sc)));
                 sum_m += (float) m * (float) (A.bsums[seg * 2] + A.bsums[seg * 2 + 1]);
                 ++is;
@@ -584,8 +621,20 @@ inline void unpack_nibbles_32(const uint8_t* q32, __m256i& lo0, __m256i& lo1,
 }
 
 float dot_q5_k_q8k_avx2(const uint8_t* w, const BlockQ8K* acts, int64_t n) {
+    // maddubs epi8 path (see Q4_K note): weights 0..31 epi8, activations
+    // epi8; pair products <= 2*31*127 = 7874 fit epi16. The qh bit-16 term
+    // is expanded in epi8: ((qh >> bp) & 1) << 4 per byte, where the epi16
+    // shifts are safe because the &1 mask (or the <<4) keeps each byte
+    // lane's value within its own byte (see analysis in commit history).
     float acc = 0.0f;
     const int64_t nb = n / 256;
+    const __m256i mask0f = _mm256_set1_epi8(0x0F);
+    const __m256i mask01 = _mm256_set1_epi8(0x01);
+    const __m256i ones16 = _mm256_set1_epi16(1);
+    auto bit16_epi8 = [&](__m256i qhv, int bp) -> __m256i {
+        __m256i t = _mm256_and_si256(_mm256_srli_epi16(qhv, bp), mask01);
+        return _mm256_slli_epi16(t, 4);  // epi8 bytes become 0 or 16
+    };
     for (int64_t b = 0; b < nb; ++b) {
         const uint8_t* blk = w + (size_t) b * 176;
         uint16_t dh, mh;
@@ -600,51 +649,26 @@ float dot_q5_k_q8k_avx2(const uint8_t* w, const BlockQ8K* acts, int64_t n) {
         __m256i acc_sc = _mm256_setzero_si256();  // integer-weighted, hsum once per block
         float sum_m = 0.0f;
         int is = 0;
+        const __m256i qhv = _mm256_loadu_si256((const __m256i*) qh);  // fixed 32B per block
         for (int j = 0; j < 256; j += 64) {
-            __m256i lo0, lo1, hi0, hi1;
-            unpack_nibbles_32(ql, lo0, lo1, hi0, hi1);
-            // qh bit expansion: bit16 per element from qh bytes (32 per group).
-            const __m256i qh0 = _mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i*) qh));
-            const __m256i qh1 = _mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i*) (qh + 16)));
             const int grp = j / 64;
-            const uint8_t u1 = (uint8_t) (1u << (2 * grp));
-            const uint8_t u2 = (uint8_t) (2u << (2 * grp));
-            auto bit16 = [](__m256i qhv, uint8_t u) -> __m256i {
-                // ((byte & u) != 0) ? 16 : 0 per epi16 lane, via compare+and+shift trick:
-                // (byte & u) is either 0 or u (a power of two); multiply by (16/u) via shift.
-                __m256i t = _mm256_and_si256(qhv, _mm256_set1_epi16((int16_t) u));
-                switch (u) {
-                    case 1: return _mm256_slli_epi16(t, 4);
-                    case 2: return _mm256_slli_epi16(t, 3);
-                    case 4: return _mm256_slli_epi16(t, 2);
-                    case 8: return _mm256_slli_epi16(t, 1);
-                    case 16: return t;
-                    case 32: return _mm256_srli_epi16(t, 1);
-                    case 64: return _mm256_srli_epi16(t, 2);
-                    default: return _mm256_srli_epi16(t, 3);  // 128
-                }
-            };
-            const __m256i vlo0 = _mm256_add_epi16(lo0, bit16(qh0, u1));
-            const __m256i vlo1 = _mm256_add_epi16(lo1, bit16(qh1, u1));
-            const __m256i vhi0 = _mm256_add_epi16(hi0, bit16(qh0, u2));
-            const __m256i vhi1 = _mm256_add_epi16(hi1, bit16(qh1, u2));
+            const __m256i qv = _mm256_loadu_si256((const __m256i*) ql);
+            const __m256i lo = _mm256_and_si256(qv, mask0f);
+            const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(qv, 4), mask0f);
+            const __m256i vlo = _mm256_add_epi8(lo, bit16_epi8(qhv, 2 * grp));
+            const __m256i vhi = _mm256_add_epi8(hi, bit16_epi8(qhv, 2 * grp + 1));
             for (int half = 0; half < 2; ++half) {
                 uint8_t sc, m;
                 scale_min_k4(is, scales, sc, m);
                 const int seg = (int) (j / 32) + half;
-                const int8_t* aq = A.qs + seg * 32;
-                __m256i al = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i*) aq));
-                __m256i ah = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i*) (aq + 16)));
-                const __m256i vl = half == 0 ? vlo0 : vhi0;
-                const __m256i vh = half == 0 ? vlo1 : vhi1;
-                __m256i s = _mm256_add_epi32(_mm256_madd_epi16(vl, al), _mm256_madd_epi16(vh, ah));
+                const __m256i aq = _mm256_loadu_si256((const __m256i*) (A.qs + seg * 32));
+                const __m256i wv = half == 0 ? vlo : vhi;
+                __m256i s = _mm256_madd_epi16(_mm256_maddubs_epi16(wv, aq), ones16);
                 acc_sc = _mm256_add_epi32(acc_sc, _mm256_mullo_epi32(s, _mm256_set1_epi32((int32_t) sc)));
                 sum_m += (float) m * (float) (A.bsums[seg * 2] + A.bsums[seg * 2 + 1]);
                 ++is;
             }
             ql += 32;
-            // qh is a fixed 32-byte array for the whole block: the same bytes
-            // are re-read each group with a different bit position (u1/u2).
         }
         const float sum_sc = (float) hsum_epi32(acc_sc);
         acc += A.d * (d * sum_sc - min * sum_m);
@@ -926,12 +950,35 @@ void add_inplace(float* out, const float* x, int64_t n) {
 
 void silu_mul(float* gate, const float* up, int64_t n) {
     if (n <= 0 || gate == nullptr || up == nullptr) return;
+#if defined(__AVX2__)
+    if (has_avx2() && has_fma()) {
+        int64_t i = 0;
+        const __m256 zero = _mm256_setzero_ps();
+        const __m256 one = _mm256_set1_ps(1.0f);
+        const __m256 c80 = _mm256_set1_ps(80.0f);
+        for (; i + 8 <= n; i += 8) {
+            __m256 g = _mm256_loadu_ps(gate + i);
+            __m256 neg_g = _mm256_max_ps(_mm256_min_ps(_mm256_sub_ps(zero, g), c80),
+                                         _mm256_set1_ps(-80.0f));
+            __m256 e = exp_ps256(neg_g);
+            __m256 silu = _mm256_div_ps(g, _mm256_add_ps(one, e));
+            __m256 u = _mm256_loadu_ps(up + i);
+            _mm256_storeu_ps(gate + i, _mm256_mul_ps(silu, u));
+        }
+        for (; i < n; ++i) {
+            const double g = (double)gate[i];
+            const double silu = g / (1.0 + std::exp(-g));
+            gate[i] = (float)(silu * (double)up[i]);
+        }
+        return;
+    }
+#endif
     for (int64_t i = 0; i < n; ++i) {
-        const double g = (double) gate[i];
+        const double g = (double)gate[i];
         // g very negative: exp(-g) overflows to +inf and g/(1+inf) -> -0, the
         // correct limit; g very positive: exp(-g) -> 0 and the factor -> g.
         const double silu = g / (1.0 + std::exp(-g));
-        gate[i] = (float) (silu * (double) up[i]);
+        gate[i] = (float)(silu * (double)up[i]);
     }
 }
 
@@ -949,6 +996,46 @@ void softmax(float* x, int64_t n) {
     for (int64_t i = 0; i < n; ++i) x[i] *= inv;
 }
 
+// Per-input preparation shared by all rows of a matvec: Q8_K-quantized
+// activations (integer fast path) and per-32 segment sums (min terms).
+struct PreparedInput {
+    std::vector<BlockQ8K> acts;
+    std::vector<float> seg_sums;
+    bool use_q8k = false;
+};
+
+void prepare_input(uint32_t type, const float* x, int64_t cols, PreparedInput& prep) {
+    prep = PreparedInput{};
+    if (type == 12 || type == 13) {
+        prep.seg_sums.assign((size_t)(cols / 32), 0.0f);
+        for (int64_t s = 0; s < cols / 32; ++s) {
+            float acc = 0.0f;
+            for (int64_t i = 0; i < 32; ++i) acc += x[s * 32 + i];
+            prep.seg_sums[(size_t)s] = acc;
+        }
+    }
+    prep.use_q8k = (type == 8 || type == 12 || type == 13) && cols % 256 == 0;
+    if (prep.use_q8k) quantize_q8k(x, cols, prep.acts);
+}
+
+float dot_row_prepared(uint32_t type, const uint8_t* row, const float* x, int64_t cols,
+                       const PreparedInput& prep) {
+    switch (type) {
+        case 0: return dot_f32((const float*)row, x, cols);
+        case 1: return dot_f16((const uint16_t*)row, x, cols);
+        case 30: return dot_bf16((const uint16_t*)row, x, cols);
+        case 8: return prep.use_q8k ? dot_q8_0_q8k(row, prep.acts.data(), cols)
+                                     : dot_q8_0_f32act(row, x, cols);
+        case 12: return prep.use_q8k ? dot_q4_k_q8k(row, prep.acts.data(), cols)
+                                     : dot_q4_k_f32act(row, x, cols, prep.seg_sums.data());
+        case 13: return prep.use_q8k ? dot_q5_k_q8k(row, prep.acts.data(), cols)
+                                     : dot_q5_k_f32act(row, x, cols, prep.seg_sums.data());
+        case 14: return dot_q6_k(row, x, cols);
+        case 23: return dot_iq4_xs(row, x, cols);
+        default: throw std::runtime_error("kernels: unsupported type in dot");
+    }
+}
+
 // y[r] = dot(W_row_r, x) with fused quantized dots (no dequantized row is
 // materialized), parallelized over rows on the persistent pool. Supported
 // types: F32, F16, BF16, Q8_0, Q4_K, Q5_K (see dequant.hpp). W rows are
@@ -962,42 +1049,105 @@ void matvec(const uint8_t* w, uint32_t type, int64_t rows, int64_t cols,
         throw std::runtime_error("kernels::matvec: cols is not a multiple of the block size");
     const size_t row_bytes = (size_t) bytes_per_block * (size_t) ((uint64_t) cols / per_block);
 
-    // Per-32-segment sums of x for the Q4_K/Q5_K min terms (shared across rows).
-    std::vector<float> seg_sums;
-    if (type == 12 || type == 13) {
-        seg_sums.assign((size_t) (cols / 32), 0.0f);
-        for (int64_t s = 0; s < cols / 32; ++s) {
-            float acc = 0.0f;
-            for (int64_t i = 0; i < 32; ++i) acc += x[s * 32 + i];
-            seg_sums[(size_t) s] = acc;
+    // Phase 3 GPU offload: large matvecs run on CUDA with weights resident
+    // in VRAM (dense Q8_0/Q6_K always; IQ4_XS/Q5_K/Q4_K experts via the LRU
+    // expert cache). Falls through to the CPU kernels on any failure.
+    // Disable with SM89_GPU=0; experts only with SM89_GPU_EXPERTS=0.
+    {
+        static const bool gpu_on = [] {
+            const char* e = std::getenv("SM89_GPU");
+            return !(e && e[0] == '0');
+        }();
+        // Per-expert single matvecs on GPU are launch-bound; experts use the
+        // grouped experts_matvec path by default. Opt back in with
+        // SM89_GPU_EXPERTS_SINGLE=1.
+        static const bool gpu_experts_single = [] {
+            const char* e = std::getenv("SM89_GPU_EXPERTS_SINGLE");
+            return e && e[0] == '1';
+        }();
+        const bool gpu_type = (type == 8 || type == 14) ||
+                              (gpu_experts_single && (type == 12 || type == 13 || type == 23));
+        if (gpu_on && gpu_type && rows * cols >= (int64_t(1) << 20)) {
+            if (sm89_gpu_matvec(type, w, rows, cols, x, y)) return;
         }
     }
 
-    // Quantized-activation fast path (llama.cpp vec_dot design): x -> Q8_K
-    // blocks once, then integer dots. Falls back to float-activation dots
-    // when cols is not a multiple of the 256-wide activation block.
-    std::vector<BlockQ8K> acts;
-    const bool use_q8k = (type == 8 || type == 12 || type == 13) && cols % 256 == 0;
-    if (use_q8k) quantize_q8k(x, cols, acts);
-
-    auto dot_row = [&](int64_t r) -> float {
-        const uint8_t* row = w + (size_t) r * row_bytes;
-        switch (type) {
-            case 0: return dot_f32((const float*) row, x, cols);
-            case 1: return dot_f16((const uint16_t*) row, x, cols);
-            case 30: return dot_bf16((const uint16_t*) row, x, cols);
-            case 8: return use_q8k ? dot_q8_0_q8k(row, acts.data(), cols) : dot_q8_0_f32act(row, x, cols);
-            case 12: return use_q8k ? dot_q4_k_q8k(row, acts.data(), cols) : dot_q4_k_f32act(row, x, cols, seg_sums.data());
-            case 13: return use_q8k ? dot_q5_k_q8k(row, acts.data(), cols) : dot_q5_k_f32act(row, x, cols, seg_sums.data());
-            case 14: return dot_q6_k(row, x, cols);
-            case 23: return dot_iq4_xs(row, x, cols);
-            default: throw std::runtime_error("kernels::matvec: unsupported type");
-        }
-    };
+    PreparedInput prep;
+    prepare_input(type, x, cols, prep);
 
     parallel_for(rows, rows * cols, [&](int64_t r0, int64_t r1) {
-        for (int64_t r = r0; r < r1; ++r) y[r] = dot_row(r);
+        for (int64_t r = r0; r < r1; ++r)
+            y[r] = dot_row_prepared(type, w + (size_t)r * row_bytes, x, cols, prep);
     });
+}
+
+bool experts_matvec(uint32_t type, const uint8_t* base, uint64_t expert_stride_bytes,
+                    const int32_t* ids, int64_t n_exp, int64_t rows_per, int64_t cols,
+                    const float* x, int64_t x_stride_elems, float* y) {
+    static const bool gpu_on = [] {
+        const char* e = std::getenv("SM89_GPU");
+        return !(e && e[0] == '0');
+    }();
+    static const bool gpu_experts = [] {
+        const char* e = std::getenv("SM89_GPU_EXPERTS");
+        return !(e && e[0] == '0');
+    }();
+    static const bool gpu_upload = [] {
+        const char* e = std::getenv("SM89_GPU_EXPERTS_UPLOAD");
+        return e && e[0] == '1';
+    }();
+    static const bool gpu_promote = [] {
+        const char* e = std::getenv("SM89_GPU_EXPERTS_PROMOTE");
+        return e && e[0] == '1';  // measured: promotion cost > benefit (rotating sets)
+    }();
+    if (type != 12 && type != 13 && type != 23) return false;
+    if (n_exp <= 0 || rows_per <= 0 || cols <= 0) return false;
+
+    // GPU grouped path: hit-only by default (upload-on-miss measured slower
+    // than CPU experts on rotating expert sets); SM89_GPU_EXPERTS_UPLOAD=1
+    // restores upload-on-miss.
+    if (gpu_on && gpu_experts) {
+        if (sm89_gpu_experts_matvec(type, base, expert_stride_bytes, ids, n_exp,
+                                    rows_per, cols, x, x_stride_elems, y, gpu_upload))
+            return true;
+    }
+
+    // CPU grouped path: one pool dispatch for all experts (vs one per
+    // expert), with per-expert input preparation when x differs per expert.
+    uint64_t per_block = 0;
+    const uint64_t bytes_per_block = block_bytes(type, &per_block);
+    if (per_block == 0 || (uint64_t)cols % per_block != 0) return false;
+    const size_t row_bytes = (size_t)bytes_per_block * (size_t)((uint64_t)cols / per_block);
+
+    std::vector<PreparedInput> preps;
+    preps.resize((size_t)n_exp);
+    for (int64_t i = 0; i < n_exp; ++i) {
+        const float* xi = x + (x_stride_elems ? (size_t)i * (size_t)x_stride_elems : 0);
+        prepare_input(type, xi, cols, preps[(size_t)i]);
+    }
+    const int64_t total_rows = n_exp * rows_per;
+    parallel_for(total_rows, total_rows * cols, [&](int64_t r0, int64_t r1) {
+        for (int64_t r = r0; r < r1; ++r) {
+            const int64_t e = r / rows_per;
+            const int64_t lr = r - e * rows_per;
+            const float* xi = x + (x_stride_elems ? (size_t)e * (size_t)x_stride_elems : 0);
+            const uint8_t* row = base + (size_t)ids[e] * (size_t)expert_stride_bytes +
+                                 (size_t)lr * row_bytes;
+            y[r] = dot_row_prepared(type, row, xi, cols, preps[(size_t)e]);
+        }
+    });
+
+    // Promotion: slices the CPU just computed are hot in page cache; upload
+    // repeat-touch slices to the VRAM expert cache for future tokens.
+    if (gpu_on && gpu_experts && gpu_promote) {
+        static std::unordered_map<const uint8_t*, int> touches;
+        const uint64_t slice_bytes = (uint64_t)rows_per * row_bytes;
+        for (int64_t i = 0; i < n_exp; ++i) {
+            const uint8_t* slice = base + (size_t)ids[i] * (size_t)expert_stride_bytes;
+            if (++touches[slice] >= 2) sm89_gpu_promote_expert(type, slice, slice_bytes);
+        }
+    }
+    return true;
 }
 
 void rope_apply(float* q, float* k, int64_t pos, int64_t n_head_q, int64_t n_head_kv,

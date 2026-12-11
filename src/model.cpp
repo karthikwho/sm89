@@ -297,6 +297,7 @@ struct ModelImpl {
     std::vector<float> qkvz, convout, beta, gate_log, o4096, y4096, z4096, qexp, kexp;
     std::vector<float> qfull, kcur, vcur, qidx, attn_gated, att_scores;
     std::vector<float> logits256, probs256, egate, eup, edown, sgate, sup, sdown;
+    std::vector<float> egate_all, eup_all, edown_all;  // grouped-expert scratch [used][...]
     std::vector<float> emb, ple_key_raw, ple_val, ple_keyn, ple_query, ple_gated, ple_normd, ple_act;
     std::vector<float> final_mixed, logits_vocab;
     std::vector<float> packed_q, packed_k, packed_iq, packed_one;
@@ -643,6 +644,9 @@ void Model::load(const std::vector<std::string>& gguf_paths) {
     st.egate.assign((size_t) cfg_.expert_ffn, 0.0f);
     st.eup.assign((size_t) cfg_.expert_ffn, 0.0f);
     st.edown.assign((size_t) N, 0.0f);
+    st.egate_all.assign((size_t) cfg_.expert_used * cfg_.expert_ffn, 0.0f);
+    st.eup_all.assign((size_t) cfg_.expert_used * cfg_.expert_ffn, 0.0f);
+    st.edown_all.assign((size_t) cfg_.expert_used * N, 0.0f);
     st.sgate.assign((size_t) cfg_.shared_expert_ffn, 0.0f);
     st.sup.assign((size_t) cfg_.shared_expert_ffn, 0.0f);
     st.sdown.assign((size_t) N, 0.0f);
@@ -978,17 +982,46 @@ uint32_t step_token(ModelImpl& st, const ModelConfig& cfg, uint32_t token) {
             const double wsc = std::max(wsum, 6.103515625e-05);  // 2^-14
             const int64_t rows_per = w.ffn_gate_exps.rows();
             const int64_t ffn = cfg.expert_ffn;
-            for (int64_t i = 0; i < kk; ++i) {
-                const int e = ids[i];
-                const float wgt = (float) ((double) wts[i] / wsc);
-                const uint8_t* gbase = w.ffn_gate_exps.data + (size_t) e * (size_t) rows_per * (size_t) row_bytes(w.ffn_gate_exps.type, N);
-                const uint8_t* ubase = w.ffn_up_exps.data + (size_t) e * (size_t) rows_per * (size_t) row_bytes(w.ffn_up_exps.type, N);
-                const uint8_t* dbase = w.ffn_down_exps.data + (size_t) e * (size_t) w.ffn_down_exps.rows() * (size_t) row_bytes(w.ffn_down_exps.type, ffn);
-                mv_rows(gbase, w.ffn_gate_exps.type, N, 0, ffn, st.mixed.data(), st.egate.data());
-                mv_rows(ubase, w.ffn_up_exps.type, N, 0, ffn, st.mixed.data(), st.eup.data());
-                kernels::silu_mul(st.egate.data(), st.eup.data(), ffn);
-                mv_rows(dbase, w.ffn_down_exps.type, ffn, 0, N, st.egate.data(), st.edown.data());
-                for (int64_t j = 0; j < N; ++j) out[j] += wgt * st.edown[(size_t) j];
+            // Grouped GPU expert path (one launch per matrix for all picked
+            // experts); falls back to the per-expert CPU loop on any failure.
+            bool grouped = false;
+            {
+                int32_t ids32[64];
+                for (int64_t i = 0; i < kk; ++i) ids32[i] = ids[i];
+                const uint64_t gstride = (uint64_t) rows_per * (uint64_t) row_bytes(w.ffn_gate_exps.type, N);
+                const uint64_t ustride = (uint64_t) rows_per * (uint64_t) row_bytes(w.ffn_up_exps.type, N);
+                const uint64_t dstride = (uint64_t) w.ffn_down_exps.rows() * (uint64_t) row_bytes(w.ffn_down_exps.type, ffn);
+                grouped = kernels::experts_matvec(w.ffn_gate_exps.type, w.ffn_gate_exps.data, gstride,
+                                                  ids32, kk, ffn, N, st.mixed.data(), 0, st.egate_all.data()) &&
+                          kernels::experts_matvec(w.ffn_up_exps.type, w.ffn_up_exps.data, ustride,
+                                                  ids32, kk, ffn, N, st.mixed.data(), 0, st.eup_all.data());
+                if (grouped) {
+                    kernels::silu_mul(st.egate_all.data(), st.eup_all.data(), kk * ffn);
+                    grouped = kernels::experts_matvec(w.ffn_down_exps.type, w.ffn_down_exps.data, dstride,
+                                                      ids32, kk, N, ffn, st.egate_all.data(), ffn,
+                                                      st.edown_all.data());
+                }
+                if (grouped) {
+                    for (int64_t i = 0; i < kk; ++i) {
+                        const float wgt = (float) ((double) wts[i] / wsc);
+                        const float* ed = st.edown_all.data() + (size_t) i * (size_t) N;
+                        for (int64_t j = 0; j < N; ++j) out[j] += wgt * ed[j];
+                    }
+                }
+            }
+            if (!grouped) {
+                for (int64_t i = 0; i < kk; ++i) {
+                    const int e = ids[i];
+                    const float wgt = (float) ((double) wts[i] / wsc);
+                    const uint8_t* gbase = w.ffn_gate_exps.data + (size_t) e * (size_t) rows_per * (size_t) row_bytes(w.ffn_gate_exps.type, N);
+                    const uint8_t* ubase = w.ffn_up_exps.data + (size_t) e * (size_t) rows_per * (size_t) row_bytes(w.ffn_up_exps.type, N);
+                    const uint8_t* dbase = w.ffn_down_exps.data + (size_t) e * (size_t) w.ffn_down_exps.rows() * (size_t) row_bytes(w.ffn_down_exps.type, ffn);
+                    mv_rows(gbase, w.ffn_gate_exps.type, N, 0, ffn, st.mixed.data(), st.egate.data());
+                    mv_rows(ubase, w.ffn_up_exps.type, N, 0, ffn, st.mixed.data(), st.eup.data());
+                    kernels::silu_mul(st.egate.data(), st.eup.data(), ffn);
+                    mv_rows(dbase, w.ffn_down_exps.type, ffn, 0, N, st.egate.data(), st.edown.data());
+                    for (int64_t j = 0; j < N; ++j) out[j] += wgt * st.edown[(size_t) j];
+                }
             }
             // shared expert, sigmoid scalar gate added plain
             mv(w.ffn_gate_shexp, st.mixed.data(), st.sgate.data());
