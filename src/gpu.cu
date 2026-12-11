@@ -639,6 +639,11 @@ struct GpuState {
     size_t ssm_elems[128] = {};
     void* auxbuf = nullptr;  // packed delta-step inputs
     size_t auxcap = 0;
+    // hc_read chain device buffers.
+    void* hc_xn = nullptr;  size_t hc_xncap = 0;
+    void* hc_lo = nullptr;  size_t hc_locap = 0;
+    void* hc_up = nullptr;  size_t hc_upcap = 0;
+    void* hc_out = nullptr; size_t hc_outcap = 0;
     // Pinned host staging for activations/results: pageable cudaMemcpyAsync
     // of a few KB is effectively synchronous staging (~10-20us); pinned
     // copies are true async DMA (~1-2us). Grown on demand.
@@ -1110,6 +1115,119 @@ void sm89_gpu_ssm_invalidate(int layer) {
     cudaFree(st.ssm_dev[layer]);
     st.ssm_dev[layer] = nullptr;
     st.ssm_elems[layer] = 0;
+}
+
+// ---- GPU hc_read chain (from CPU-computed xn; rms_norm stays on CPU
+// because the sequential double sum is latency-bound on consumer FP64) ----
+__global__ void hc_scale_silu_kernel(float* __restrict__ lo, int n_lo, int hc_lr,
+                                     float inv_hc) {
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n_lo;
+         i += blockDim.x * gridDim.x) {
+        float v = lo[i] * inv_hc;
+        if (i < hc_lr) v = v / (1.0f + expf(-v));
+        lo[i] = v;
+    }
+}
+
+__global__ void hc_mix_kernel(const float* __restrict__ xn, const float* __restrict__ up,
+                              float* __restrict__ out, int n_embd, int hc, float inv_hc) {
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n_embd;
+         i += blockDim.x * gridDim.x) {
+        float s = 0.0f;
+        for (int c = 0; c < hc; ++c) {
+            const float u = up[(size_t) c * n_embd + i];
+            const float sig = 1.0f / (1.0f + expf(-u));
+            s = __fadd_rn(s, __fmul_rn(xn[(size_t) c * n_embd + i], sig));
+        }
+        out[i] = __fmul_rn(s, inv_hc);
+    }
+}
+
+static bool hc_launch_matvec(GpuState& st, uint32_t type, const void* dev_w,
+                             const float* xdev, float* ydev, int64_t rows,
+                             int64_t cols) {
+    const int rb = row_bytes_for(type, cols);
+    if (rb <= 0) return false;
+    const int warps_per_block = 8;
+    const int grid = (int) ((rows + warps_per_block - 1) / warps_per_block);
+    if (type == 8) {
+        if (rows < 2048) {
+            matvec_q8_0_block_kernel<<<(int) rows, 256>>>(
+                (const uint8_t*) dev_w, xdev, ydev, (int) rows, (int) cols, rb, 1);
+        } else {
+            matvec_q8_0_kernel<<<grid, warps_per_block * 32>>>(
+                (const uint8_t*) dev_w, xdev, ydev, (int) rows, (int) cols, rb, 1);
+        }
+    } else if (type == 14) {
+        matvec_q6_k_kernel<<<grid, warps_per_block * 32>>>(
+            (const uint8_t*) dev_w, xdev, ydev, (int) rows, (int) cols, rb, 1);
+    } else {
+        return false;
+    }
+    (void) st;
+    return cudaGetLastError() == cudaSuccess;
+}
+
+bool sm89_gpu_hc_read(const float* xn_host, uint32_t down_type,
+                      const uint8_t* down_w, int64_t n_lo, uint32_t up_type,
+                      const uint8_t* up_w, int64_t up_rows, int64_t n_embd,
+                      int64_t hc_dim, int64_t hc_lr, float* mixed,
+                      float* inject_out) {
+    GpuState& st = state();
+    if (!st.ok || xn_host == nullptr || down_w == nullptr ||
+        up_w == nullptr || mixed == nullptr || n_embd <= 0 || hc_dim <= 0 ||
+        hc_dim % n_embd != 0 || n_lo <= 0 || hc_lr < 0 || hc_lr > n_lo ||
+        up_rows != hc_dim)
+        return false;
+    if ((down_type != 8 && down_type != 14) || (up_type != 8 && up_type != 14))
+        return false;
+    const int64_t hc = hc_dim / n_embd;
+    const int rb_down = row_bytes_for(down_type, hc_dim);
+    const int rb_up = row_bytes_for(up_type, n_lo);
+    if (rb_down <= 0 || rb_up <= 0) return false;
+    void* dev_down = nullptr;
+    void* dev_up = nullptr;
+    if (!upload(down_w, (size_t) n_lo * rb_down, down_type, false, &dev_down)) return false;
+    if (!upload(up_w, (size_t) up_rows * rb_up, up_type, false, &dev_up)) return false;
+    if (!ensure_buffer(&st.hc_xn, &st.hc_xncap, (size_t) hc_dim * sizeof(float)) ||
+        !ensure_buffer(&st.hc_lo, &st.hc_locap, (size_t) n_lo * sizeof(float)) ||
+        !ensure_buffer(&st.hc_up, &st.hc_upcap, (size_t) up_rows * sizeof(float)) ||
+        !ensure_buffer(&st.hc_out, &st.hc_outcap, (size_t) (n_embd + hc) * sizeof(float)))
+        return false;
+    const size_t out_elems = (size_t) (n_embd + hc);
+    if (!ensure_pinned(&st.pxbuf, &st.pxcap, (size_t) hc_dim * sizeof(float)) ||
+        !ensure_pinned(&st.pybuf, &st.pycap, out_elems * sizeof(float)))
+        return false;
+    // rms_norm stays on CPU (double-exact sequential); upload xn only.
+    std::memcpy(st.pxbuf, xn_host, (size_t) hc_dim * sizeof(float));
+    GPU_CHECK(cudaMemcpyAsync(st.hc_xn, st.pxbuf, (size_t) hc_dim * sizeof(float),
+                              cudaMemcpyHostToDevice, 0));
+    if (!hc_launch_matvec(st, down_type, dev_down, (const float*) st.hc_xn,
+                          (float*) st.hc_lo, n_lo, hc_dim))
+        return false;
+    const float inv_hc = 1.0f / (float) hc;
+    hc_scale_silu_kernel<<<(unsigned) ((n_lo + 255) / 256), 256>>>(
+        (float*) st.hc_lo, (int) n_lo, (int) hc_lr, inv_hc);
+    if (cudaGetLastError() != cudaSuccess) return false;
+    if (!hc_launch_matvec(st, up_type, dev_up, (const float*) st.hc_lo,
+                          (float*) st.hc_up, up_rows, n_lo))
+        return false;
+    hc_mix_kernel<<<(unsigned) ((n_embd + 255) / 256), 256>>>(
+        (const float*) st.hc_xn, (const float*) st.hc_up, (float*) st.hc_out,
+        (int) n_embd, (int) hc, inv_hc);
+    if (cudaGetLastError() != cudaSuccess) return false;
+    if (inject_out != nullptr) {
+        GPU_CHECK(cudaMemcpyAsync((float*) st.hc_out + n_embd,
+                                  (const float*) st.hc_lo + hc_lr,
+                                  (size_t) hc * sizeof(float), cudaMemcpyDeviceToDevice, 0));
+    }
+    GPU_CHECK(cudaMemcpyAsync(st.pybuf, st.hc_out, out_elems * sizeof(float),
+                              cudaMemcpyDeviceToHost, 0));
+    GPU_CHECK(cudaStreamSynchronize(0));
+    std::memcpy(mixed, st.pybuf, (size_t) n_embd * sizeof(float));
+    if (inject_out != nullptr)
+        std::memcpy(inject_out, (const float*) st.pybuf + n_embd, (size_t) hc * sizeof(float));
+    return true;
 }
 
 // ---- GPU KV cache + attention (step_batch) ----

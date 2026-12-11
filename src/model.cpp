@@ -231,6 +231,14 @@ void mv_slice(const TensorRef& t, int64_t row0, int64_t nrows, const float* x, f
 
 // GPU-resident SSM delta state (env opt-in; CPU state stays authoritative
 // for snapshots via sync hooks in save/restore/reset).
+static bool gpu_hc_wanted() {
+    static const bool yes = [] {
+        const char* e = std::getenv("SM89_GPU_HC");
+        return e && e[0] == '1';
+    }();
+    return yes;
+}
+
 static bool gpu_ssm_wanted() {
     static const bool yes = [] {
         const char* e = std::getenv("SM89_GPU_SSM");
@@ -397,6 +405,13 @@ void hc_read(ModelImpl& st, const float* R, const float* w_norm, const TensorRef
     const float eps = (float) st.eps;
     for (int64_t c = 0; c < hc; ++c)
         kernels::rms_norm(R + c * n_embd, w_norm + c * n_embd, st.xn.data() + c * n_embd, n_embd, eps);
+    if (gpu_hc_wanted()) {
+        const int64_t n_lo0 = fused_inject ? hc_lr + hc : hc_lr;
+        if (sm89_gpu_hc_read(st.xn.data(), down_inject.type, down_inject.data, n_lo0,
+                             up.type, up.data, up.rows(), n_embd, hc_dim, hc_lr,
+                             mixed, inject_out))
+            return;
+    }
     const int64_t n_lo = fused_inject ? hc_lr + hc : hc_lr;
     mv_slice(down_inject, 0, n_lo, st.xn.data(), st.lo_buf.data());
     const float inv_hc = 1.0f / (float) hc;

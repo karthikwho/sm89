@@ -62,6 +62,11 @@ bool sm89_gpu_delta_step(int, const float*, const float*, const float*, const fl
 void sm89_gpu_ssm_to_host(int, float*, int64_t) {}
 void sm89_gpu_ssm_from_host(int, const float*, int64_t) {}
 void sm89_gpu_ssm_invalidate(int) {}
+bool sm89_gpu_hc_read(const float*, uint32_t, const uint8_t*, int64_t,
+                      uint32_t, const uint8_t*, int64_t, int64_t, int64_t, int64_t,
+                      float*, float*) {
+    return false;
+}
 #endif
 
 namespace sm89::kernels {

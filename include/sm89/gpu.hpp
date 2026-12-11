@@ -103,5 +103,17 @@ bool sm89_gpu_delta_step(int layer, const float* host_state_init, const float* q
                          const float* g, float* out, int64_t heads,
                          int64_t head_dim, int64_t state_dim);
 void sm89_gpu_ssm_to_host(int layer, float* host_state, int64_t elems);
+
+// GPU hc_read chain from CPU-computed xn (rms_norm stays on CPU: the
+// sequential double sum is latency-bound on consumer FP64): down proj ->
+// scale+silu -> up proj -> sigmoid mix with device-resident
+// intermediates, one xn upload and one sync per call. Types must be
+// dense Q8_0/Q6_K. inject_out (hc floats) written only when non-null.
+// Returns false to fall back to the CPU hc_read.
+bool sm89_gpu_hc_read(const float* xn, uint32_t down_type,
+                      const uint8_t* down_w, int64_t n_lo, uint32_t up_type,
+                      const uint8_t* up_w, int64_t up_rows, int64_t n_embd,
+                      int64_t hc_dim, int64_t hc_lr, float* mixed,
+                      float* inject_out);
 void sm89_gpu_ssm_from_host(int layer, const float* host_state, int64_t elems);
 void sm89_gpu_ssm_invalidate(int layer);
