@@ -231,6 +231,19 @@ void mv_slice(const TensorRef& t, int64_t row0, int64_t nrows, const float* x, f
 
 // GPU-resident SSM delta state (env opt-in; CPU state stays authoritative
 // for snapshots via sync hooks in save/restore/reset).
+static bool adapt_pin_wanted() {
+    static const bool yes = [] {
+        const char* e = std::getenv("SM89_ADAPT_PIN");
+        return e && e[0] == '1';
+    }();
+    return yes;
+}
+
+struct ModelImpl;
+// Defined after ModelImpl (below); promotes hottest (layer,expert) pairs
+// into the VRAM expert cache periodically when SM89_ADAPT_PIN=1.
+static void maybe_adapt_pin(ModelImpl& st, const ModelConfig& cfg);
+
 static bool gpu_hc_wanted() {
     static const bool yes = [] {
         const char* e = std::getenv("SM89_GPU_HC");
@@ -362,7 +375,56 @@ struct ModelImpl {
     std::vector<float> packed_q, packed_k, packed_iq, packed_one;
     std::vector<int> sel_ids;
     std::vector<float> block_scores;
+    // Adaptive expert pinning (SM89_ADAPT_PIN): pick counts + held flags,
+    // sized [block_count * expert_count] in load.
+    std::vector<int32_t> pin_counts;
+    std::vector<char> pin_held;
+    int64_t pin_tokens = 0;
 };
+
+// Periodically promote the hottest (layer,expert) pairs (by pick counts
+// accumulated in step_token/step_batch) into the VRAM expert cache.
+// Called once per sequential token; no-op unless SM89_ADAPT_PIN=1.
+static void maybe_adapt_pin(ModelImpl& st, const ModelConfig& cfg) {
+    if (!adapt_pin_wanted() || st.pin_counts.empty()) return;
+    static const int64_t every = [] {
+        const char* e = std::getenv("SM89_ADAPT_PIN_EVERY");
+        return e ? std::atoll(e) : (int64_t) 64;
+    }();
+    static const int64_t budget = [] {
+        const char* e = std::getenv("SM89_ADAPT_PIN_N");
+        return e ? std::atoll(e) : (int64_t) 1200;
+    }();
+    if (every <= 0 || (++st.pin_tokens % every) != 0) return;
+    const int64_t ec = cfg.expert_count;
+    const int64_t total = (int64_t) st.pin_counts.size();
+    const int64_t want = std::min(budget, total);
+    if (want <= 0) return;
+    thread_local std::vector<int32_t> idx;
+    idx.resize((size_t) total);
+    for (int64_t i = 0; i < total; ++i) idx[(size_t) i] = (int32_t) i;
+    std::nth_element(idx.begin(), idx.begin() + (size_t) want, idx.end(),
+                     [&](int32_t a, int32_t b) {
+                         return st.pin_counts[(size_t) a] > st.pin_counts[(size_t) b];
+                     });
+    std::fill(st.pin_held.begin(), st.pin_held.end(), (char) 0);
+    const int64_t N = cfg.hidden;
+    for (int64_t i = 0; i < want; ++i) {
+        const int64_t p = idx[(size_t) i];
+        if (st.pin_counts[(size_t) p] <= 0) break;
+        const int64_t lay = p / ec, exp = p % ec;
+        st.pin_held[(size_t) p] = 1;
+        LayerW& w = st.layers[(size_t) lay];
+        auto promote = [&](const TensorRef& t, int64_t cols) {
+            const uint64_t stride =
+                (uint64_t) t.rows() * (uint64_t) row_bytes(t.type, cols);
+            sm89_gpu_promote_expert(t.type, t.data + (size_t) exp * (size_t) stride, stride);
+        };
+        promote(w.ffn_gate_exps, N);
+        promote(w.ffn_up_exps, N);
+        promote(w.ffn_down_exps, cfg.expert_ffn);
+    }
+}
 
 
 }  // namespace
@@ -933,6 +995,8 @@ void Model::load(const std::vector<std::string>& gguf_paths) {
     st.qidx.assign((size_t) st.idx_heads * st.idx_dim, 0.0f);
     st.attn_gated.assign((size_t) cfg_.head_count * HD, 0.0f);
     st.logits256.assign((size_t) cfg_.expert_count, 0.0f);
+    st.pin_counts.assign((size_t) cfg_.block_count * (size_t) cfg_.expert_count, 0);
+    st.pin_held.assign((size_t) cfg_.block_count * (size_t) cfg_.expert_count, 0);
     st.probs256.assign((size_t) cfg_.expert_count, 0.0f);
     st.egate.assign((size_t) cfg_.expert_ffn, 0.0f);
     st.eup.assign((size_t) cfg_.expert_ffn, 0.0f);
@@ -1427,6 +1491,10 @@ uint32_t step_token(ModelImpl& st, const ModelConfig& cfg, uint32_t token) {
             }
             double wsum = 0.0;
             for (int64_t i = 0; i < kk; ++i) wsum += (double) wts[i];
+            if (adapt_pin_wanted() && !st.pin_counts.empty()) {
+                int32_t* pc = st.pin_counts.data() + (size_t) l * (size_t) cfg.expert_count;
+                for (int64_t i = 0; i < kk; ++i) pc[ids[i]]++;
+            }
             const double wsc = std::max(wsum, 6.103515625e-05);  // 2^-14
             // Basalt --route-tail-skip (T=1 form): drop entries ranked >= R
             // whose expert no GPU holds; survivors keep wts/wsc with NO
@@ -1586,6 +1654,7 @@ uint32_t step_token(ModelImpl& st, const ModelConfig& cfg, uint32_t token) {
             TA = TimingAcc{};
         }
     }
+    maybe_adapt_pin(st, cfg);
     st.seq.push_back(token);
     st.pos = pos + 1;
     return best;
@@ -2202,6 +2271,13 @@ std::vector<uint32_t> step_batch(ModelImpl& st, const ModelConfig& cfg, const ui
                 }
                 }
             });
+            if (adapt_pin_wanted() && !st.pin_counts.empty()) {
+                int32_t* pc = st.pin_counts.data() + (size_t) l * (size_t) cfg.expert_count;
+                for (int64_t b = 0; b < B; ++b) {
+                    const int32_t* ids_b = ids_all.data() + (size_t) b * (size_t) kk;
+                    for (int64_t i = 0; i < kk; ++i) pc[ids_b[i]]++;
+                }
+            }
             const uint64_t gstride = (uint64_t) rows_per * (uint64_t) row_bytes(w.ffn_gate_exps.type, N);
             const uint64_t ustride = (uint64_t) rows_per * (uint64_t) row_bytes(w.ffn_up_exps.type, N);
             const uint64_t dstride =
