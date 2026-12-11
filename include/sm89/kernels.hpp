@@ -1,0 +1,64 @@
+#pragma once
+
+#include <cstdint>
+#include <vector>
+
+namespace sm89::kernels {
+
+// ---- elementwise / norm ----
+
+// out = rms_norm(x) * w   (w may be nullptr for unweighted)
+void rms_norm(const float* x, const float* w, float* out, int64_t n, float eps);
+
+// out += x (elementwise)
+void add_inplace(float* out, const float* x, int64_t n);
+
+// out = silu(gate) * up, in place on gate
+void silu_mul(float* gate, const float* up, int64_t n);
+
+// in-place softmax over n elements
+void softmax(float* x, int64_t n);
+
+// ---- linear algebra over (possibly quantized) weights ----
+
+// y[rows] = W * x, where W is stored GGUF-style: dims[0]=cols (contiguous),
+// dims[1]=rows; element (r,c) at flat index c + r*cols. `w` points at raw
+// tensor bytes of ggml `type` (see dequant.hpp for supported types).
+void matvec(const uint8_t* w, uint32_t type, int64_t rows, int64_t cols,
+            const float* x, float* y);
+
+// ---- rotary embeddings (MRoPE sections, text path: all sections use pos) ----
+struct RopeSpec {
+    int64_t dim = 64;
+    int32_t sections[4] = {11, 11, 10, 0};
+    double freq_base = 1e7;
+};
+
+// Apply RoPE in place to q [n_head_q][dim] and k [n_head_kv][dim] at position pos.
+void rope_apply(float* q, float* k, int64_t pos, int64_t n_head_q, int64_t n_head_kv,
+                const RopeSpec& spec);
+
+// ---- gated delta-rule SSM (linear attention) ----
+// State layout (owned by kernels.cpp): s is [heads][state_dim][head_dim]
+// row-major, i.e. s[(h * state_dim + d) * head_dim + i].
+struct DeltaState {
+    std::vector<float> s;
+};
+
+// One recurrent step for all heads (already convolutional/silu'd q,k,v inputs):
+//   decay g_t = exp(log_decay) per head; beta per head in (0,1).
+//   kv_mem = S^T k ; delta = beta * (v - kv_mem); S = S*decay + k (x) delta
+//   out = S_new^T q   (scaled by 1/sqrt(head_dim) applied by caller via q pre-scale if desired)
+// Implementations must match docs/KERNEL_SEMANTICS.md (written alongside).
+void gated_delta_step(DeltaState& st, const float* q, const float* k, const float* v,
+                      const float* beta, const float* decay, float* out,
+                      int64_t heads, int64_t head_dim, int64_t state_dim);
+
+// Causal depthwise conv1d for SSM input projection output:
+//   x: [channels][time] is processed token-by-token by the caller via the
+//   one-step form: out_ch = sum_{i<kernel} w[ch][i] * hist[ch][i], then hist shifts.
+void causal_conv1d_step(const float* x, const float* w, const float* bias,
+                        float* hist /* [channels][kernel-1], oldest first */, float* out,
+                        int64_t channels, int64_t kernel);
+
+}  // namespace sm89::kernels
