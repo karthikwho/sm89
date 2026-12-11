@@ -1,0 +1,37 @@
+{
+  "id": "chatcmpl-cadbe5f52c6a4cca96ba7bd3",
+  "object": "chat.completion",
+  "created": 1797014339,
+  "model": "basalt-qwen4",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "The image is described as follows:\n- **Background Color:** The background of the image is white.\n- **Rectangle:** There is a large, solid red rectangle located in the top-left quadrant of the image.\n- **Circle:** A solid blue circle is positioned in the bottom-right quadrant.\n- **Text:** In the bottom-left corner, there is small black text that reads \"SM89 1080P\"."
+      },
+      "finish_reason": "stop"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 2095,
+    "completion_tokens": 91,
+    "total_tokens": 2186,
+    "prompt_tokens_details": {
+      "cached_tokens": 0
+    }
+  },
+  "timings": {
+    "cache_n": 0,
+    "prompt_n": 2095,
+    "prompt_ms": 5400.7,
+    "prompt_per_token_ms": 2.578,
+    "prompt_per_second": 387.9,
+    "predicted_n": 91,
+    "predicted_ms": 1404.9,
+    "predicted_per_token_ms": 15.438,
+    "predicted_per_second": 64.8,
+    "draft_n": 99,
+    "draft_n_accepted": 65
+  }
+}
