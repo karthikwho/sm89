@@ -72,6 +72,11 @@ struct RopeSpec {
 void rope_apply(float* q, float* k, int64_t pos, int64_t n_head_q, int64_t n_head_kv,
                 const RopeSpec& spec);
 
+// M-RoPE variant: pair i (of dim/2) takes position stream i%3 from pos3
+// (t, h, w); angle exponent uses the global pair index (Basalt mrope.hpp).
+void rope_apply_mrope(float* q, float* k, const int64_t pos3[3], int64_t n_head_q,
+                      int64_t n_head_kv, const RopeSpec& spec);
+
 // ---- gated delta-rule SSM (linear attention) ----
 // State layout (owned by kernels.cpp): s is [heads][state_dim][head_dim]
 // row-major, i.e. s[(h * state_dim + d) * head_dim + i].

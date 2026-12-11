@@ -25,6 +25,7 @@
 #include "sm89/model.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -303,6 +304,12 @@ struct ModelImpl {
     std::vector<uint32_t> seq;  // tokens processed so far (PLE predecessors)
     int64_t pos = 0;
     int64_t route_from_pos = INT64_MAX;  // route-tail-skip active for pos >= this (last prompt token onward)
+    // Vision (per-generate): embedding rows + M-RoPE triples per prompt cell.
+    const float* vis_rows = nullptr;
+    std::vector<VisionRun> vis_runs;
+    int64_t vis_run_idx = 0, vis_ordinal = 0;  // next image-pad row cursor
+    std::vector<std::array<int64_t, 3>> pos3;  // per prompt cell (t,h,w)
+    int64_t mrope_cursor = 0;                  // cursor after prompt cells
 
     // scratch (sized in load)
     std::vector<float> R, mixed, block_out, xn, lo_buf, up_buf, inject;
@@ -438,6 +445,39 @@ void rope_heads(float* heads, int64_t n_head, int64_t head_dim, int64_t pos,
     kernels::rope_apply(packed.data(), nullptr, pos, n_head, 0, spec);
     for (int64_t h = 0; h < n_head; ++h)
         std::memcpy(heads + h * head_dim, packed.data() + h * dim, (size_t) dim * sizeof(float));
+}
+
+// M-RoPE variant with per-cell (t,h,w) triples.
+void rope_heads3(float* heads, int64_t n_head, int64_t head_dim, const int64_t pos3[3],
+                 const kernels::RopeSpec& spec, std::vector<float>& packed) {
+    const int64_t dim = spec.dim;
+    packed.assign((size_t) n_head * (size_t) dim, 0.0f);
+    for (int64_t h = 0; h < n_head; ++h)
+        std::memcpy(packed.data() + h * dim, heads + h * head_dim, (size_t) dim * sizeof(float));
+    kernels::rope_apply_mrope(packed.data(), nullptr, pos3, n_head, 0, spec);
+    for (int64_t h = 0; h < n_head; ++h)
+        std::memcpy(heads + h * head_dim, packed.data() + h * dim, (size_t) dim * sizeof(float));
+}
+
+std::array<int64_t, 3> cell_triple(const ModelImpl& st, int64_t cell) {
+    if (cell < (int64_t) st.pos3.size()) return st.pos3[(size_t) cell];
+    const int64_t c = st.mrope_cursor + (cell - (int64_t) st.pos3.size());
+    return {c, c, c};
+}
+
+// If `token` is an image pad with a vision row available, copy it into
+// emb_out and advance the run cursor; returns true when consumed.
+bool vision_embed_row(ModelImpl& st, const ModelConfig& cfg, uint32_t token, float* emb_out) {
+    if (!st.vis_rows || token != cfg.image_id) return false;
+    if (st.vis_run_idx >= (int64_t) st.vis_runs.size()) return false;
+    const VisionRun& run = st.vis_runs[(size_t) st.vis_run_idx];
+    const int64_t idx = run.offset + st.vis_ordinal;
+    std::memcpy(emb_out, st.vis_rows + (size_t) idx * cfg.hidden, (size_t) cfg.hidden * sizeof(float));
+    if (++st.vis_ordinal >= run.nx * run.ny) {
+        st.vis_ordinal = 0;
+        ++st.vis_run_idx;
+    }
+    return true;
 }
 
 void l2_norm_rows(float* x, int64_t rows, int64_t cols, float eps) {
@@ -823,6 +863,12 @@ void Model::reset() {
     std::memset(st.mtp_attn.tail, 0, sizeof(st.mtp_attn.tail));
     std::memset(st.mtp_attn.dead, 0, sizeof(st.mtp_attn.dead));
     st.mtp_attn.dead_set = false;
+    st.vis_rows = nullptr;
+    st.vis_runs.clear();
+    st.vis_run_idx = 0;
+    st.vis_ordinal = 0;
+    st.pos3.clear();
+    st.mrope_cursor = 0;
 }
 
 namespace {
@@ -857,11 +903,13 @@ uint32_t step_token(ModelImpl& st, const ModelConfig& cfg, uint32_t token) {
 
     // embed: hc identical copies of the token row (hc_init)
     {
-        const uint8_t* row = st.token_embd.data + (size_t) token * (size_t) row_bytes(st.token_embd.type, N);
-        if (type_supported_by_kernels(st.token_embd.type))
-            dequantize_row(row, st.token_embd.type, N, st.emb.data());
-        else
-            dequant_row_local(st.token_embd.type, row, N, st.emb.data());
+        if (!vision_embed_row(st, cfg, token, st.emb.data())) {
+            const uint8_t* row = st.token_embd.data + (size_t) token * (size_t) row_bytes(st.token_embd.type, N);
+            if (type_supported_by_kernels(st.token_embd.type))
+                dequantize_row(row, st.token_embd.type, N, st.emb.data());
+            else
+                dequant_row_local(st.token_embd.type, row, N, st.emb.data());
+        }
         for (int64_t c = 0; c < HC; ++c) std::memcpy(st.R.data() + c * N, st.emb.data(), (size_t) N * sizeof(float));
     }
 
@@ -1008,7 +1056,7 @@ uint32_t step_token(ModelImpl& st, const ModelConfig& cfg, uint32_t token) {
                 for (int64_t i = 0; i < st.idx_dim; ++i) meanv[i] *= inv_b;
                 float pooled_new[256];
                 kernels::rms_norm(meanv, w.idx_k_norm, pooled_new, st.idx_dim, eps);
-                rope_heads(pooled_new, 1, st.idx_dim, pos - (block - 1), rope, st.packed_one);
+                { auto tr = cell_triple(st, pos - (block - 1)); rope_heads3(pooled_new, 1, st.idx_dim, tr.data(), rope, st.packed_one); }
                 ar.pooled.insert(ar.pooled.end(), pooled_new, pooled_new + st.idx_dim);
             }
             // K, V
@@ -1016,7 +1064,7 @@ uint32_t step_token(ModelImpl& st, const ModelConfig& cfg, uint32_t token) {
             mv(w.attn_v, st.mixed.data(), st.vcur.data());
             for (int64_t h = 0; h < NKV; ++h)
                 kernels::rms_norm(st.kcur.data() + h * HD, w.attn_k_norm, st.kcur.data() + h * HD, HD, eps);
-            rope_heads(st.kcur.data(), NKV, HD, pos, rope, st.packed_k);
+            { auto tr = cell_triple(st, pos); rope_heads3(st.kcur.data(), NKV, HD, tr.data(), rope, st.packed_k); }
             ar.kcache.insert(ar.kcache.end(), st.kcur.begin(), st.kcur.end());
             ar.vcache.insert(ar.vcache.end(), st.vcur.begin(), st.vcur.end());
             // Q (first half of each head block) + gate (second half)
@@ -1024,13 +1072,13 @@ uint32_t step_token(ModelImpl& st, const ModelConfig& cfg, uint32_t token) {
             for (int64_t h = 0; h < NH; ++h)
                 kernels::rms_norm(st.qfull.data() + h * 2 * HD, w.attn_q_norm, st.attn_gated.data() + h * HD, HD, eps);
             // attn_gated temporarily holds the normed q (heads x HD contiguous)
-            rope_heads(st.attn_gated.data(), NH, HD, pos, rope, st.packed_q);
+            { auto tr = cell_triple(st, pos); rope_heads3(st.attn_gated.data(), NH, HD, tr.data(), rope, st.packed_q); }
             // indexer query
             mv(w.idx_q, st.mixed.data(), st.qidx.data());
             for (int64_t h = 0; h < st.idx_heads; ++h)
                 kernels::rms_norm(st.qidx.data() + h * st.idx_dim, w.idx_q_norm, st.qidx.data() + h * st.idx_dim,
                                   st.idx_dim, eps);
-            rope_heads(st.qidx.data(), st.idx_heads, st.idx_dim, pos, rope, st.packed_iq);
+            { auto tr = cell_triple(st, pos); rope_heads3(st.qidx.data(), st.idx_heads, st.idx_dim, tr.data(), rope, st.packed_iq); }
             // selection: per-cell score = its block's score; tail block uses the dead key +1e9
             const int64_t n_kv = pos + 1;
             const int64_t n_bid = n_kv / block;
@@ -1424,12 +1472,14 @@ std::vector<uint32_t> step_batch(ModelImpl& st, const ModelConfig& cfg, const ui
     std::vector<float> R((size_t) B * HCD), mixed((size_t) B * N), block_out((size_t) B * N),
         inject((size_t) B * HC);
     for (int64_t b = 0; b < B; ++b) {
-        const uint8_t* row =
-            st.token_embd.data + (size_t) tokens[b] * (size_t) row_bytes(st.token_embd.type, N);
-        if (type_supported_by_kernels(st.token_embd.type))
-            dequantize_row(row, st.token_embd.type, N, st.emb.data());
-        else
-            dequant_row_local(st.token_embd.type, row, N, st.emb.data());
+        if (!vision_embed_row(st, cfg, tokens[b], st.emb.data())) {
+            const uint8_t* row =
+                st.token_embd.data + (size_t) tokens[b] * (size_t) row_bytes(st.token_embd.type, N);
+            if (type_supported_by_kernels(st.token_embd.type))
+                dequantize_row(row, st.token_embd.type, N, st.emb.data());
+            else
+                dequant_row_local(st.token_embd.type, row, N, st.emb.data());
+        }
         for (int64_t c = 0; c < HC; ++c)
             std::memcpy(R.data() + (size_t) b * HCD + c * N, st.emb.data(), (size_t) N * sizeof(float));
     }
@@ -1617,7 +1667,7 @@ std::vector<uint32_t> step_batch(ModelImpl& st, const ModelConfig& cfg, const ui
                     for (int64_t i = 0; i < st.idx_dim; ++i) meanv[i] *= inv_b;
                     float pooled_new[256];
                     kernels::rms_norm(meanv, w.idx_k_norm, pooled_new, st.idx_dim, eps);
-                    rope_heads(pooled_new, 1, st.idx_dim, pos - (block - 1), rope, st.packed_one);
+                    { auto tr = cell_triple(st, pos - (block - 1)); rope_heads3(pooled_new, 1, st.idx_dim, tr.data(), rope, st.packed_one); }
                     ar.pooled.insert(ar.pooled.end(), pooled_new, pooled_new + st.idx_dim);
                 }
                 std::memcpy(st.kcur.data(), k_all.data() + (size_t) b * NKV * HD,
@@ -1627,7 +1677,7 @@ std::vector<uint32_t> step_batch(ModelImpl& st, const ModelConfig& cfg, const ui
                 float* qfull_b = q_all.data() + (size_t) b * NH * 2 * HD;
                 for (int64_t h = 0; h < NKV; ++h)
                     kernels::rms_norm(st.kcur.data() + h * HD, w.attn_k_norm, st.kcur.data() + h * HD, HD, eps);
-                rope_heads(st.kcur.data(), NKV, HD, pos, rope, st.packed_k);
+                { auto tr = cell_triple(st, pos); rope_heads3(st.kcur.data(), NKV, HD, tr.data(), rope, st.packed_k); }
                 ar.kcache.insert(ar.kcache.end(), st.kcur.begin(), st.kcur.end());
                 ar.vcache.insert(ar.vcache.end(), st.vcur.begin(), st.vcur.end());
                 if (pos_snaps) {
@@ -1641,13 +1691,13 @@ std::vector<uint32_t> step_batch(ModelImpl& st, const ModelConfig& cfg, const ui
                 }
                 for (int64_t h = 0; h < NH; ++h)
                     kernels::rms_norm(qfull_b + h * 2 * HD, w.attn_q_norm, st.attn_gated.data() + h * HD, HD, eps);
-                rope_heads(st.attn_gated.data(), NH, HD, pos, rope, st.packed_q);
+                { auto tr = cell_triple(st, pos); rope_heads3(st.attn_gated.data(), NH, HD, tr.data(), rope, st.packed_q); }
                 std::memcpy(st.qidx.data(), iq_all.data() + (size_t) b * st.idx_heads * st.idx_dim,
                             (size_t) st.idx_heads * st.idx_dim * sizeof(float));
                 for (int64_t h = 0; h < st.idx_heads; ++h)
                     kernels::rms_norm(st.qidx.data() + h * st.idx_dim, w.idx_q_norm,
                                       st.qidx.data() + h * st.idx_dim, st.idx_dim, eps);
-                rope_heads(st.qidx.data(), st.idx_heads, st.idx_dim, pos, rope, st.packed_iq);
+                { auto tr = cell_triple(st, pos); rope_heads3(st.qidx.data(), st.idx_heads, st.idx_dim, tr.data(), rope, st.packed_iq); }
                 const int64_t n_kv = pos + 1;
                 const int64_t n_bid = n_kv / block;
                 st.block_scores.assign((size_t) n_bid + 1, 0.0f);
@@ -1951,7 +2001,7 @@ void mtp_kv_append(ModelImpl& st, const ModelConfig& cfg, const float* R_in, uin
     mv(w.attn_v, mixed.data(), vcur.data());
     for (int64_t h = 0; h < NKV; ++h)
         kernels::rms_norm(kcur.data() + h * HD, w.attn_k_norm, kcur.data() + h * HD, HD, eps);
-    rope_heads(kcur.data(), NKV, HD, cell, rope, st.packed_k);
+    { auto tr = cell_triple(st, cell); rope_heads3(kcur.data(), NKV, HD, tr.data(), rope, st.packed_k); }
     AttnRuntime& ar = st.mtp_attn;
     const size_t need = (size_t) (cell + 1) * NKV * HD;
     if (ar.kcache.size() < need) ar.kcache.resize(need, 0.0f);
@@ -1999,7 +2049,7 @@ uint32_t mtp_step(ModelImpl& st, const ModelConfig& cfg, const float* R_in, uint
     mv(w.attn_q, mixed.data(), qfull.data());
     for (int64_t h = 0; h < NH; ++h)
         kernels::rms_norm(qfull.data() + h * 2 * HD, w.attn_q_norm, q.data() + h * HD, HD, eps);
-    rope_heads(q.data(), NH, HD, cell, rope, st.packed_q);
+    { auto tr = cell_triple(st, cell); rope_heads3(q.data(), NH, HD, tr.data(), rope, st.packed_q); }
     // Dense attention over cells 0..cell
     AttnRuntime& ar = st.mtp_attn;
     const float scale = 1.0f / std::sqrt((float) HD);
@@ -2192,7 +2242,8 @@ int64_t mtp_draft_chain(ModelImpl& st, const ModelConfig& cfg, const float* R_an
 }  // namespace
 
 std::vector<uint32_t> Model::generate(const std::vector<uint32_t>& prompt, int max_new,
-                                      const std::function<void(uint32_t)>& on_token) {
+                                      const std::function<void(uint32_t)>& on_token,
+                                      const VisionTokens* vision) {
     if (state_ == nullptr) throw std::runtime_error("model: generate before load");
     if (max_new <= 0 || prompt.empty()) return {};
     reset();
@@ -2205,12 +2256,48 @@ std::vector<uint32_t> Model::generate(const std::vector<uint32_t>& prompt, int m
                             : INT64_MAX;
     if (const char* e = std::getenv("SM89_ROUTE_FROM_POS"))
         st.route_from_pos = std::atoll(e);  // diagnostic override (oracle parity)
+    // Vision: per-cell M-RoPE triples + embedding rows for this generate.
+    st.vis_rows = vision ? vision->rows : nullptr;
+    if (vision) st.vis_runs = vision->runs;
+    if (vision) {
+        int64_t m = 0, ord = -1, run_p = 0;
+        size_t run_idx = 0;
+        for (uint32_t tok : prompt) {
+            if (tok == cfg_.image_id && run_idx < vision->runs.size()) {
+                if (ord < 0) {
+                    ord = 0;
+                    run_p = m;
+                }
+                const VisionRun& run = vision->runs[run_idx];
+                st.pos3.push_back({run_p, run_p + ord / run.nx, run_p + ord % run.nx});
+                if (++ord >= run.nx * run.ny) {
+                    ord = -1;
+                    ++run_idx;
+                    m = run_p + std::max(run.nx, run.ny);
+                }
+            } else {
+                if (ord >= 0) {
+                    const VisionRun& run = vision->runs[run_idx];
+                    m = run_p + std::max(run.nx, run.ny);
+                    ord = -1;
+                    ++run_idx;
+                }
+                st.pos3.push_back({m, m, m});
+                ++m;
+            }
+        }
+        if (ord >= 0) {
+            const VisionRun& run = vision->runs[run_idx];
+            m = run_p + std::max(run.nx, run.ny);
+        }
+        st.mrope_cursor = m;
+    }
     uint32_t next = 0;
     static const int64_t mtp_d = [] {
         const char* e = std::getenv("SM89_MTP_DRAFT");
         return e ? (int64_t) std::atoll(e) : 0;
     }();
-    const bool mtp_on = mtp_d > 0 && st.mtp.present;
+    const bool mtp_on = mtp_d > 0 && st.mtp.present && !vision;  // MTP drafting: text-only v1
     std::vector<float> mtp_R_anchor;
     bool have_mtp_anchor = false;
     {

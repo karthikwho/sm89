@@ -1442,6 +1442,43 @@ void rope_apply(float* q, float* k, int64_t pos, int64_t n_head_q, int64_t n_hea
     rope_rows(k, n_head_kv, dim, cos_tab, sin_tab);
 }
 
+void rope_apply_mrope(float* q, float* k, const int64_t pos3[3], int64_t n_head_q,
+                      int64_t n_head_kv, const RopeSpec& spec) {
+    const int64_t dim = spec.dim;
+    if (dim < 2 || (dim % 2) != 0) return;
+    const int64_t half = dim / 2;
+    // Per-stream cos/sin tables; pair i reads stream i%3 with the global
+    // pair index in the frequency exponent (Basalt mrope.hpp).
+    double cos_tab[3][128];
+    double sin_tab[3][128];
+    if (half > 128) return;
+    for (int s = 0; s < 3; ++s) {
+        for (int64_t i = 0; i < half; ++i) {
+            const double inv = std::pow(spec.freq_base, -2.0 * (double) i / (double) dim);
+            const double ang = (double) pos3[s] * inv;
+            cos_tab[s][i] = std::cos(ang);
+            sin_tab[s][i] = std::sin(ang);
+        }
+    }
+    auto apply_rows = [&](float* rows, int64_t n_head) {
+        if (rows == nullptr) return;
+        for (int64_t r = 0; r < n_head; ++r) {
+            float* row = rows + (size_t) r * (size_t) dim;
+            for (int64_t i = 0; i < half; ++i) {
+                const int s = (int) (i % 3);
+                const float a = row[i];
+                const float b = row[i + half];
+                const float c = (float) cos_tab[s][i];
+                const float sn = (float) sin_tab[s][i];
+                row[i] = a * c - b * sn;
+                row[i + half] = a * sn + b * c;
+            }
+        }
+    };
+    apply_rows(q, n_head_q);
+    apply_rows(k, n_head_kv);
+}
+
 void gated_delta_step(DeltaState& st, const float* q, const float* k, const float* v,
                       const float* beta, const float* decay, float* out,
                       int64_t heads, int64_t head_dim, int64_t state_dim) {

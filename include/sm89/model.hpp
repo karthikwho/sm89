@@ -43,6 +43,17 @@ struct ModelConfig {
 // hyper-connections, MoE FFNs, PLE n-gram embeddings, MTP head (unused by
 // greedy generation in v1). Single-sequence state: call reset() between
 // independent generations or rely on generate() resetting at entry.
+// Vision embedding rows fed into the trunk in place of token_embd for
+// image-pad cells (one run per image, in prompt order).
+struct VisionRun {
+    int64_t offset = 0;  // first row index into `rows`
+    int64_t nx = 0, ny = 0;
+};
+struct VisionTokens {
+    const float* rows = nullptr;  // [total_tokens][hidden] F32
+    std::vector<VisionRun> runs;
+};
+
 class Model {
   public:
     Model() = default;
@@ -65,7 +76,8 @@ class Model {
     // prompt). Stops at EOS or max_new tokens. on_token, if set, is called
     // with each generated id as it is produced.
     std::vector<uint32_t> generate(const std::vector<uint32_t>& prompt, int max_new,
-                                   const std::function<void(uint32_t)>& on_token = {});
+                                   const std::function<void(uint32_t)>& on_token = {},
+                                   const VisionTokens* vision = nullptr);
 
   private:
     ModelConfig cfg_;

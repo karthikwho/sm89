@@ -21,6 +21,7 @@
 //   are decoded; streamed responses are close-delimited.
 
 #include "sm89/server.hpp"
+#include "sm89/vision.hpp"
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -545,6 +546,7 @@ struct ChatMsg {
     std::string role;       // system | user | assistant | tool
     std::string content;    // plain text
     std::string reasoning;  // reasoning_content / thinking blocks (assistant history)
+    std::vector<std::string> images_b64;  // base64 payloads of image parts, in order
 };
 
 // Extracts plain text from an OpenAI/Anthropic `content` value: a string, or
@@ -805,6 +807,24 @@ bool parse_messages(const Json& arr, std::vector<ChatMsg>& msgs, std::string& er
         }
         if (const Json* rc = m.find("reasoning_content"); rc && rc->is_str()) msg.reasoning += rc->str;
         if (const Json* rc = m.find("reasoning"); rc && rc->is_str()) msg.reasoning += rc->str;
+        if (content && content->is_arr()) {
+            for (const Json& part : content->arr) {
+                if (!part.is_obj()) continue;
+                if (const Json* iu = part.find("image_url")) {
+                    if (const Json* u = iu->find("url"); u && u->is_str()) {
+                        std::string url = u->str;
+                        const size_t comma = url.find(',');
+                        if (comma != std::string::npos) url = url.substr(comma + 1);
+                        msg.images_b64.push_back(url);
+                    }
+                    continue;
+                }
+                if (const Json* src = part.find("source")) {
+                    if (const Json* d = src->find("data"); d && d->is_str()) msg.images_b64.push_back(d->str);
+                    continue;
+                }
+            }
+        }
         msgs.push_back(std::move(msg));
     }
     return true;
@@ -1034,7 +1054,8 @@ void anthropic_nonstream(int fd, const ServerCtx& ctx, const std::string& id, co
 // with each token's decoded piece as produced (streaming); returning false
 // from a send just stops further sends, generation runs to its end.
 GenOutcome run_generation(ServerCtx& ctx, const std::vector<uint32_t>& prompt_ids, int max_new,
-                          const std::function<void(const std::string&)>& on_piece) {
+                          const std::function<void(const std::string&)>& on_piece,
+                          const VisionTokens* vision = nullptr) {
     std::vector<uint32_t> ids;
     {
         std::lock_guard<std::mutex> lock(ctx.gen_mutex);
@@ -1042,12 +1063,117 @@ GenOutcome run_generation(ServerCtx& ctx, const std::vector<uint32_t>& prompt_id
             ids = ctx.model.generate(prompt_ids, max_new, [&ctx, &on_piece](uint32_t id) {
                 std::string piece = decode_one(ctx, id);
                 if (!piece.empty()) on_piece(piece);
-            });
+            }, vision);
         } else {
-            ids = ctx.model.generate(prompt_ids, max_new);
+            ids = ctx.model.generate(prompt_ids, max_new, {}, vision);
         }
     }
     return finish_of(ids, max_new);
+}
+
+// ---- vision prep: decode+encode images, expand pad placeholders ----
+std::vector<uint8_t> b64_decode(const std::string& s) {
+    static const std::array<int8_t, 256> kTab = [] {
+        std::array<int8_t, 256> t;
+        t.fill(-1);
+        for (int i = 0; i < 26; ++i) t['A' + i] = (int8_t) i;
+        for (int i = 0; i < 26; ++i) t['a' + i] = (int8_t) (26 + i);
+        for (int i = 0; i < 10; ++i) t['0' + i] = (int8_t) (52 + i);
+        t[(unsigned char) '+'] = 62;
+        t[(unsigned char) '/'] = 63;
+        return t;
+    }();
+    std::vector<uint8_t> vals;
+    vals.reserve(s.size() * 3 / 4 + 3);
+    uint32_t acc = 0;
+    int nbits = 0;
+    for (unsigned char c : s) {
+        if (c == '=') break;
+        const int8_t v = kTab[c];
+        if (v < 0) continue;  // skip whitespace/junk
+        acc = (acc << 6) | (uint32_t) v;
+        nbits += 6;
+        if (nbits >= 8) {
+            nbits -= 8;
+            vals.push_back((uint8_t) (acc >> nbits));
+            if (nbits > 0) acc &= (uint32_t) ((1u << nbits) - 1);
+            else acc = 0;
+        }
+    }
+    return vals;
+}
+
+vision::VisionEncoder* vision_encoder(std::string& err) {
+    static vision::VisionEncoder enc;
+    static bool tried = false;
+    static bool ok = false;
+    if (!tried) {
+        tried = true;
+        const char* env = std::getenv("SM89_MMPROJ");
+        std::string path = env ? env
+                               : std::string(std::getenv("HOME") ? std::getenv("HOME") : "") +
+                                     "/models/Qwen4-35B-A3B/UD-Q4_K_S/mmproj-F16.gguf";
+        ok = enc.load(path, err);
+        if (!ok) std::fprintf(stderr, "sm89 serve: vision encoder load failed: %s\n", err.c_str());
+    }
+    return ok ? &enc : nullptr;
+}
+
+struct PreparedVision {
+    std::vector<float> rows;
+    std::vector<VisionRun> runs;
+};
+
+// Encodes every image part (in message order) and expands the single
+// image_pad placeholder following each <|vision_start|> into nx*ny pads.
+bool prepare_vision(const ServerCtx& ctx, const std::vector<ChatMsg>& msgs,
+                    std::vector<uint32_t>& prompt_ids, PreparedVision& pv, std::string& err) {
+    std::vector<std::string> images;
+    for (const ChatMsg& m : msgs)
+        for (const std::string& b64 : m.images_b64) images.push_back(b64);
+    if (images.empty()) return true;
+    vision::VisionEncoder* enc = vision_encoder(err);
+    if (!enc) return false;
+    for (const std::string& b64 : images) {
+        const std::vector<uint8_t> bytes = b64_decode(b64);
+        if (std::getenv("SM89_VISION_DEBUG")) {
+            std::fprintf(stderr, "vision b64 len=%zu decoded=%zu first8:", b64.size(), bytes.size());
+            for (size_t i = 0; i < bytes.size() && i < 8; ++i) std::fprintf(stderr, " %02x", bytes[i]);
+            std::fprintf(stderr, "\n");
+        }
+        vision::Image img;
+        if (!vision::decode_png(bytes.data(), bytes.size(), img, err)) return false;
+        std::vector<float> rows;
+        int nx = 0, ny = 0;
+        if (!enc->encode(img, rows, nx, ny, err)) return false;
+        VisionRun run;
+        run.offset = (int64_t) (pv.rows.size() / 2048);
+        run.nx = nx;
+        run.ny = ny;
+        pv.runs.push_back(run);
+        pv.rows.insert(pv.rows.end(), rows.begin(), rows.end());
+    }
+    const std::vector<uint32_t> pad_ids = ctx.tok.encode("<|image_pad|>");
+    const std::vector<uint32_t> vs_ids = ctx.tok.encode("<|vision_start|>");
+    if (pad_ids.size() != 1 || vs_ids.size() != 1) {
+        err = "vision special tokens not found in tokenizer";
+        return false;
+    }
+    const uint32_t pad = pad_ids[0], vs = vs_ids[0];
+    std::vector<uint32_t> expanded;
+    expanded.reserve(prompt_ids.size());
+    size_t run_idx = 0;
+    for (size_t i = 0; i < prompt_ids.size(); ++i) {
+        const uint32_t id = prompt_ids[i];
+        if (id == pad && i > 0 && prompt_ids[i - 1] == vs && run_idx < pv.runs.size()) {
+            const VisionRun& run = pv.runs[run_idx++];
+            for (int64_t k = 0; k < run.nx * run.ny; ++k) expanded.push_back(pad);
+        } else {
+            expanded.push_back(id);
+        }
+    }
+    prompt_ids = std::move(expanded);
+    return true;
 }
 
 void handle_chat_completions(ServerCtx& ctx, int fd, const std::string& body_text, bool& headers_sent) {
@@ -1077,7 +1203,22 @@ void handle_chat_completions(ServerCtx& ctx, int fd, const std::string& body_tex
     ChatOpts opts = resolve_effort_openai(body);
     opts.tools = body.find("tools");
     const std::string prompt_text = render_chat_prompt(msgs, opts);
-    const std::vector<uint32_t> prompt_ids = ctx.tok.encode(prompt_text);
+    std::vector<uint32_t> prompt_ids = ctx.tok.encode(prompt_text);
+    PreparedVision pv;
+    {
+        std::string verr;
+        if (!prepare_vision(ctx, msgs, prompt_ids, pv, verr)) {
+            send_error(fd, 500, verr);
+            return;
+        }
+    }
+    VisionTokens vision;
+    const VisionTokens* vision_ptr = nullptr;
+    if (!pv.runs.empty()) {
+        vision.rows = pv.rows.data();
+        vision.runs = pv.runs;
+        vision_ptr = &vision;
+    }
     const int64_t max_new64 = clamp_max_new(ctx, fd, prompt_ids, want);
     if (max_new64 < 0) return;
     const int max_new = (int) std::min<int64_t>(max_new64, 1 << 30);
@@ -1098,7 +1239,7 @@ void handle_chat_completions(ServerCtx& ctx, int fd, const std::string& body_tex
         GenOutcome outcome;
         {
             std::lock_guard<std::mutex> lock(ctx.gen_mutex);
-            outcome = finish_of(ctx.model.generate(prompt_ids, max_new), max_new);
+            outcome = finish_of(ctx.model.generate(prompt_ids, max_new, {}, vision_ptr), max_new);
         }
         headers_sent = true;
         openai_nonstream(fd, ctx, id, created, outcome, prompt_tokens,
@@ -1118,7 +1259,7 @@ void handle_chat_completions(ServerCtx& ctx, int fd, const std::string& body_tex
     };
     GenOutcome outcome = run_generation(ctx, prompt_ids, max_new, [&splitter, &emit_piece](const std::string& piece) {
         splitter.feed(piece, emit_piece);
-    });
+    }, vision_ptr);
     splitter.flush(emit_piece);
     if (alive) {
         size_t completion_tokens = filter_ids(ctx, outcome.ids).size();
@@ -1154,7 +1295,7 @@ void handle_messages(ServerCtx& ctx, int fd, const std::string& body_text, bool&
             send_error(fd, 400, "unsupported system content shape");
             return;
         }
-        if (!trim(text).empty()) msgs.push_back(ChatMsg{"system", text, ""});
+        if (!trim(text).empty()) msgs.push_back(ChatMsg{"system", text, "", {}});
     }
     std::string error;
     std::vector<ChatMsg> rest;
@@ -1176,7 +1317,22 @@ void handle_messages(ServerCtx& ctx, int fd, const std::string& body_text, bool&
         return;
     }
     ChatOpts opts = resolve_effort_anthropic(body);
-    const std::vector<uint32_t> prompt_ids = ctx.tok.encode(render_chat_prompt(msgs, opts));
+    std::vector<uint32_t> prompt_ids = ctx.tok.encode(render_chat_prompt(msgs, opts));
+    PreparedVision pv;
+    {
+        std::string verr;
+        if (!prepare_vision(ctx, msgs, prompt_ids, pv, verr)) {
+            send_error(fd, 500, verr);
+            return;
+        }
+    }
+    VisionTokens vision;
+    const VisionTokens* vision_ptr = nullptr;
+    if (!pv.runs.empty()) {
+        vision.rows = pv.rows.data();
+        vision.runs = pv.runs;
+        vision_ptr = &vision;
+    }
     const int64_t max_new64 = clamp_max_new(ctx, fd, prompt_ids, want);
     if (max_new64 < 0) return;
     const int max_new = (int) std::min<int64_t>(max_new64, 1 << 30);
@@ -1196,7 +1352,7 @@ void handle_messages(ServerCtx& ctx, int fd, const std::string& body_text, bool&
         GenOutcome outcome;
         {
             std::lock_guard<std::mutex> lock(ctx.gen_mutex);
-            outcome = finish_of(ctx.model.generate(prompt_ids, max_new), max_new);
+            outcome = finish_of(ctx.model.generate(prompt_ids, max_new, {}, vision_ptr), max_new);
         }
         headers_sent = true;
         anthropic_nonstream(fd, ctx, id, outcome, prompt_tokens,
@@ -1247,7 +1403,7 @@ void handle_messages(ServerCtx& ctx, int fd, const std::string& body_text, bool&
     };
     GenOutcome outcome = run_generation(ctx, prompt_ids, max_new, [&splitter, &emit_piece](const std::string& piece) {
         splitter.feed(piece, emit_piece);
-    });
+    }, vision_ptr);
     splitter.flush(emit_piece);
     if (alive) {
         alive = send_sse(fd, "content_block_stop",
