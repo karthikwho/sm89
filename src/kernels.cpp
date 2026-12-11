@@ -55,6 +55,13 @@ bool sm89_gpu_attention(int, const float*, int64_t, int64_t, int64_t, int64_t, c
     return false;
 }
 uint64_t sm89_gpu_resident_bytes() { return 0; }
+bool sm89_gpu_delta_step(int, const float*, const float*, const float*, const float*,
+                         const float*, const float*, float*, int64_t, int64_t, int64_t) {
+    return false;
+}
+void sm89_gpu_ssm_to_host(int, float*, int64_t) {}
+void sm89_gpu_ssm_from_host(int, const float*, int64_t) {}
+void sm89_gpu_ssm_invalidate(int) {}
 #endif
 
 namespace sm89::kernels {

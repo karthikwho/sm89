@@ -229,6 +229,16 @@ void mv_slice(const TensorRef& t, int64_t row0, int64_t nrows, const float* x, f
     mv_rows(t.data, t.type, t.cols(), row0, nrows, x, y);
 }
 
+// GPU-resident SSM delta state (env opt-in; CPU state stays authoritative
+// for snapshots via sync hooks in save/restore/reset).
+static bool gpu_ssm_wanted() {
+    static const bool yes = [] {
+        const char* e = std::getenv("SM89_GPU_SSM");
+        return e && e[0] == '1';
+    }();
+    return yes;
+}
+
 struct MvOut {
     const TensorRef* t;
     float* y;
@@ -934,7 +944,9 @@ void Model::load(const std::vector<std::string>& gguf_paths) {
 void Model::reset() {
     if (state_ == nullptr) return;
     ModelImpl& st = state_->impl;
-    for (auto& s : st.ssm) {
+    for (size_t li = 0; li < st.ssm.size(); ++li) {
+        auto& s = st.ssm[li];
+        if (gpu_ssm_wanted()) sm89_gpu_ssm_invalidate((int) li);
         s.delta.s.clear();
         std::fill(s.conv_hist.begin(), s.conv_hist.end(), 0.0f);
     }
@@ -1004,6 +1016,7 @@ uint32_t step_token(ModelImpl& st, const ModelConfig& cfg, uint32_t token) {
     struct TimingAcc {
         double mixer = 0, router = 0, experts = 0, rest = 0;
         double hcpre = 0, hc = 0, ssm = 0, attn = 0;
+        double ssmproj = 0, ssmdelta = 0, ssmnorm = 0;
         int64_t tokens = 0;
     };
     static thread_local TimingAcc TA;
@@ -1115,6 +1128,7 @@ uint32_t step_token(ModelImpl& st, const ModelConfig& cfg, uint32_t token) {
                                        {&w.ssm_beta_alpha, ba.data()}};
                 mv_multi(st.mixed.data(), outs, 2);
             }
+            t_add(TA.ssmproj);
             float* qkv = st.qkvz.data();
             float* z = st.qkvz.data() + st.ssm_channels;
             SsmRuntime& sr = st.ssm[(size_t) l];
@@ -1141,8 +1155,23 @@ uint32_t step_token(ModelImpl& st, const ModelConfig& cfg, uint32_t token) {
                     st.kexp[(size_t) h * st.ssm_state + i] = k[(size_t) kh * st.ssm_state + i];
                 }
             }
-            kernels::gated_delta_step(sr.delta, st.qexp.data(), st.kexp.data(), v, st.beta.data(),
-                                      st.gate_log.data(), st.o4096.data(), st.ssm_v, st.ssm_state, st.ssm_state);
+            bool gpu_delta = false;
+            if (gpu_ssm_wanted()) {
+                thread_local std::vector<float> gv;
+                gv.assign((size_t) st.ssm_v, 0.0f);
+                for (int64_t h = 0; h < st.ssm_v; ++h)
+                    gv[(size_t) h] = std::exp(st.gate_log[(size_t) h]);
+                gpu_delta = sm89_gpu_delta_step(
+                    (int) l, sr.delta.s.empty() ? nullptr : sr.delta.s.data(),
+                    st.qexp.data(), st.kexp.data(), v, st.beta.data(), gv.data(),
+                    st.o4096.data(), st.ssm_v, st.ssm_state, st.ssm_state);
+            }
+            if (!gpu_delta)
+                kernels::gated_delta_step(sr.delta, st.qexp.data(), st.kexp.data(), v,
+                                          st.beta.data(), st.gate_log.data(),
+                                          st.o4096.data(), st.ssm_v, st.ssm_state,
+                                          st.ssm_state);
+            t_add(TA.ssmdelta);
             // gated norm: rms(o)*ssm_norm*sigmoid(z), per v-head
             for (int64_t h = 0; h < st.ssm_v; ++h) {
                 kernels::rms_norm(st.o4096.data() + h * st.ssm_state, w.ssm_norm, st.y4096.data() + h * st.ssm_state,
@@ -1152,6 +1181,7 @@ uint32_t step_token(ModelImpl& st, const ModelConfig& cfg, uint32_t token) {
                     st.y4096[(size_t) h * st.ssm_state + i] *= sigmoidf(zv);
                 }
             }
+            t_add(TA.ssmnorm);
             mv(w.ssm_out, st.y4096.data(), st.block_out.data());
             t_add(TA.ssm);
         } else {
@@ -1533,9 +1563,11 @@ uint32_t step_token(ModelImpl& st, const ModelConfig& cfg, uint32_t token) {
         if (TA.tokens % 64 == 0) {
             std::fprintf(stderr,
                          "sm89-timing tokens=%lld mixer=%.1fms router=%.1fms experts=%.1fms rest=%.1fms "
-                         "hcpre=%.1fms hc=%.1fms ssm=%.1fms attn=%.1fms\n",
+                         "hcpre=%.1fms hc=%.1fms ssm=%.1fms attn=%.1fms "
+                         "ssmproj=%.1fms ssmdelta=%.1fms ssmnorm=%.1fms\n",
                          (long long) TA.tokens, TA.mixer, TA.router, TA.experts, TA.rest,
-                         TA.hcpre, TA.hc, TA.ssm, TA.attn);
+                         TA.hcpre, TA.hc, TA.ssm, TA.attn,
+                         TA.ssmproj, TA.ssmdelta, TA.ssmnorm);
             TA = TimingAcc{};
         }
     }
@@ -1580,6 +1612,9 @@ StateSnapshot save_snapshot(ModelImpl& st, bool with_fixed = true) {
         s.delta.resize(st.ssm.size());
         s.conv_hist.resize(st.ssm.size());
         for (size_t i = 0; i < st.ssm.size(); ++i) {
+            if (gpu_ssm_wanted() && !st.ssm[i].delta.s.empty())
+                sm89_gpu_ssm_to_host((int) i, st.ssm[i].delta.s.data(),
+                                     (int64_t) st.ssm[i].delta.s.size());
             s.delta[i] = st.ssm[i].delta.s;
             s.conv_hist[i] = st.ssm[i].conv_hist;
         }
@@ -1602,6 +1637,9 @@ StateSnapshot save_snapshot(ModelImpl& st, bool with_fixed = true) {
 void restore_snapshot(ModelImpl& st, const StateSnapshot& s) {
     for (size_t i = 0; i < st.ssm.size() && i < s.delta.size(); ++i) {
         st.ssm[i].delta.s = s.delta[i];
+        if (gpu_ssm_wanted() && !st.ssm[i].delta.s.empty())
+            sm89_gpu_ssm_from_host((int) i, st.ssm[i].delta.s.data(),
+                                   (int64_t) st.ssm[i].delta.s.size());
         st.ssm[i].conv_hist = s.conv_hist[i];
     }
     st.ple_hist = s.ple_hist;
@@ -1634,8 +1672,12 @@ void restore_to_position(ModelImpl& st, const StateSnapshot& base, int64_t accep
     }
     const int64_t b = accepted - 1;
     for (size_t i = 0; i < st.ssm.size(); ++i) {
-        if ((int64_t) base.delta_pos.size() > b && i < base.delta_pos[(size_t) b].size())
+        if ((int64_t) base.delta_pos.size() > b && i < base.delta_pos[(size_t) b].size()) {
             st.ssm[i].delta.s = base.delta_pos[(size_t) b][i];
+            if (gpu_ssm_wanted() && !st.ssm[i].delta.s.empty())
+                sm89_gpu_ssm_from_host((int) i, st.ssm[i].delta.s.data(),
+                                       (int64_t) st.ssm[i].delta.s.size());
+        }
         if ((int64_t) base.conv_pos.size() > b && i < base.conv_pos[(size_t) b].size())
             st.ssm[i].conv_hist = base.conv_pos[(size_t) b][i];
     }

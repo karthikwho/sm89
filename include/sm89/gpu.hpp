@@ -90,3 +90,18 @@ bool sm89_gpu_promote_expert(uint32_t type, const uint8_t* slice, uint64_t bytes
 
 // Total bytes currently held in the device upload cache (diagnostics).
 uint64_t sm89_gpu_resident_bytes();
+
+// GPU gated-delta recurrence step with device-resident state per layer.
+// Mirrors kernels::gated_delta_step numerics exactly (d-ascending sums;
+// `g` is the host-computed exp decay per head). State is uploaded from
+// host_state on first use; afterwards the device copy is authoritative
+// until sm89_gpu_ssm_to_host. q/k: [heads][state_dim], v/out:
+// [heads][head_dim], beta/g: [heads]. Returns false (CPU fallback) when
+// unsupported (head_dim > 128, layer >= 128, GPU unavailable).
+bool sm89_gpu_delta_step(int layer, const float* host_state_init, const float* q,
+                         const float* k, const float* v, const float* beta,
+                         const float* g, float* out, int64_t heads,
+                         int64_t head_dim, int64_t state_dim);
+void sm89_gpu_ssm_to_host(int layer, float* host_state, int64_t elems);
+void sm89_gpu_ssm_from_host(int layer, const float* host_state, int64_t elems);
+void sm89_gpu_ssm_invalidate(int layer);

@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "sm89/dequant.hpp"
+#include "sm89/gpu.hpp"
 #include "sm89/kernels.hpp"
 
 static int failures = 0;
@@ -191,6 +192,65 @@ static void check_grouped(uint32_t type, int64_t rows_per, int64_t cols, size_t 
     CHECK(true, name);
 }
 
+// GPU gated-delta step vs CPU kernels::gated_delta_step: exact equality
+// expected (same d-ascending accumulation order, host-computed decay).
+// Skipped (no-op pass) when the GPU path is unavailable.
+static void check_delta() {
+    using namespace sm89::kernels;
+    const int64_t heads = 4, hd = 128, sd = 128;
+    std::vector<float> q((size_t) heads * sd), k((size_t) heads * sd), v((size_t) heads * hd);
+    std::vector<float> beta((size_t) heads), gate((size_t) heads), g((size_t) heads);
+    DeltaState ref;
+    ref.s.assign((size_t) heads * sd * hd, 0.0f);
+    auto frand = [](int i) { return (float)(((i * 2654435761u) >> 8) % 1000) / 1000.0f - 0.5f; };
+    for (size_t i = 0; i < q.size(); ++i) q[i] = frand((int) i + 1);
+    for (size_t i = 0; i < k.size(); ++i) k[i] = frand((int) i + 777);
+    for (size_t i = 0; i < v.size(); ++i) v[i] = frand((int) i + 31337);
+    for (size_t i = 0; i < ref.s.size(); ++i) ref.s[i] = frand((int) i + 999) * 0.1f;
+    for (int64_t h = 0; h < heads; ++h) {
+        beta[(size_t) h] = 0.2f + 0.15f * (float) h;
+        gate[(size_t) h] = -0.3f - 0.1f * (float) h;
+        g[(size_t) h] = std::exp(gate[(size_t) h]);
+    }
+    std::vector<float> out_ref((size_t) heads * hd), out_gpu((size_t) heads * hd);
+    std::vector<float> init = ref.s;
+    bool gpu_ok = true;
+    for (int step = 0; step < 2; ++step) {
+        gated_delta_step(ref, q.data(), k.data(), v.data(), beta.data(), gate.data(),
+                         out_ref.data(), heads, hd, sd);
+        const float* initp = (step == 0) ? init.data() : nullptr;
+        // After step 0 the device state is authoritative; pass nullptr and
+        // rely on sm89_gpu_delta_step not re-uploading (ptr non-null state).
+        if (step == 1) {
+            // Ensure device holds ref state from step 0: it does (same layer).
+            initp = nullptr;
+        }
+        gpu_ok = sm89_gpu_delta_step(3, initp, q.data(), k.data(), v.data(),
+                                     beta.data(), g.data(), out_gpu.data(), heads,
+                                     hd, sd) &&
+                 gpu_ok;
+        if (!gpu_ok) break;
+        double worst = 0.0;
+        for (size_t i = 0; i < out_ref.size(); ++i) {
+            const double d = std::fabs((double) out_ref[i] - (double) out_gpu[i]);
+            if (d > worst) worst = d;
+        }
+        std::vector<float> dev_state(ref.s.size());
+        sm89_gpu_ssm_to_host(3, dev_state.data(), (int64_t) dev_state.size());
+        double worst_s = 0.0;
+        for (size_t i = 0; i < ref.s.size(); ++i) {
+            const double d = std::fabs((double) ref.s[i] - (double) dev_state[i]);
+            if (d > worst_s) worst_s = d;
+        }
+        std::printf("delta step%d: out_maxdiff=%.3g state_maxdiff=%.3g\n", step, worst, worst_s);
+        CHECK(worst == 0.0 && worst_s == 0.0, "gpu delta bit-identical");
+        if (worst != 0.0 || worst_s != 0.0) return;
+    }
+    sm89_gpu_ssm_invalidate(3);
+    if (!gpu_ok) std::printf("delta: GPU path unavailable, skipped\n");
+    CHECK(true, "gpu delta available-or-skipped");
+}
+
 int main() {
     setenv("SM89_GPU_EXPERTS_UPLOAD", "1", 1);
     // Shapes cross the 1M-MAC GPU dispatch threshold.
@@ -207,6 +267,7 @@ int main() {
     check_grouped(12, 64, 2048, 144 * 8, "Q4_K grouped experts");
     check_grouped(13, 2048, 512, 176 * 2, "Q5_K grouped experts");
     check_grouped(23, 512, 2048, 136 * 8, "IQ4_XS grouped experts");
+    check_delta();
     std::printf("%d checks, %d failures\n", checks, failures);
     return failures == 0 ? 0 : 1;
 }

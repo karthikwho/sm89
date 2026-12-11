@@ -634,6 +634,11 @@ struct GpuState {
     size_t bsumcap = 0;
     bool split_pending = false;
     int64_t split_nsub = 0, split_rows = 0;
+    // GPU-resident SSM delta state per layer (SM89_GPU_SSM).
+    void* ssm_dev[128] = {};
+    size_t ssm_elems[128] = {};
+    void* auxbuf = nullptr;  // packed delta-step inputs
+    size_t auxcap = 0;
     // Pinned host staging for activations/results: pageable cudaMemcpyAsync
     // of a few KB is effectively synchronous staging (~10-20us); pinned
     // copies are true async DMA (~1-2us). Grown on demand.
@@ -999,6 +1004,112 @@ bool sm89_gpu_matvec_multi(const GpuMvEntry* entries, int64_t n, int64_t cols,
         GPU_CHECK(cudaStreamSynchronize(0));
     }
     return true;
+}
+
+// ---- GPU gated-delta recurrence (device-resident state) ----
+// Block per head (128 threads), thread j owns column j. Per-column
+// accumulation order is d-ascending, matching the CPU row-wise
+// kernels::gated_delta_step exactly (decay factors arrive host-computed).
+// Requires head_dim <= 128 (host falls back to CPU otherwise).
+__global__ void delta_step_kernel(float* __restrict__ S, const float* __restrict__ q,
+                                  const float* __restrict__ k, const float* __restrict__ v,
+                                  const float* __restrict__ beta, const float* __restrict__ g,
+                                  float* __restrict__ out, int hd, int sd) {
+    const int h = blockIdx.x;
+    const int j = threadIdx.x;
+    if (j >= hd) return;
+    float* Sh = S + (size_t) h * sd * hd;
+    const float gh = g[h];
+    for (int d = 0; d < sd; ++d) Sh[(size_t) d * hd + j] *= gh;
+    float kv = 0.0f;
+    for (int d = 0; d < sd; ++d) kv += Sh[(size_t) d * hd + j] * k[(size_t) h * sd + d];
+    const float delta = beta[h] * (v[(size_t) h * hd + j] - kv);
+    for (int d = 0; d < sd; ++d) Sh[(size_t) d * hd + j] += k[(size_t) h * sd + d] * delta;
+    float acc = 0.0f;
+    for (int d = 0; d < sd; ++d) acc += Sh[(size_t) d * hd + j] * q[(size_t) h * sd + d];
+    out[(size_t) h * hd + j] = acc;
+}
+
+static bool ssm_ensure_state(GpuState& st, int layer, size_t elems,
+                             const float* host_init) {
+    if (st.ssm_dev[layer] != nullptr && st.ssm_elems[layer] == elems) return true;
+    if (st.ssm_dev[layer] != nullptr) {
+        cudaFree(st.ssm_dev[layer]);
+        st.ssm_dev[layer] = nullptr;
+        st.ssm_elems[layer] = 0;
+    }
+    if (cudaMalloc(&st.ssm_dev[layer], elems * sizeof(float)) != cudaSuccess) return false;
+    st.ssm_elems[layer] = elems;
+    if (host_init != nullptr) {
+        GPU_CHECK(cudaMemcpy(st.ssm_dev[layer], host_init, elems * sizeof(float),
+                             cudaMemcpyHostToDevice));
+    } else {
+        GPU_CHECK(cudaMemset(st.ssm_dev[layer], 0, elems * sizeof(float)));
+    }
+    return true;
+}
+
+bool sm89_gpu_delta_step(int layer, const float* host_state_init, const float* q,
+                         const float* k, const float* v, const float* beta,
+                         const float* g, float* out, int64_t heads,
+                         int64_t head_dim, int64_t state_dim) {
+    GpuState& st = state();
+    if (!st.ok || layer < 0 || layer >= 128 || heads <= 0 || head_dim <= 0 ||
+        head_dim > 128 || state_dim <= 0 || q == nullptr || k == nullptr ||
+        v == nullptr || beta == nullptr || g == nullptr || out == nullptr)
+        return false;
+    const size_t elems = (size_t) heads * (size_t) state_dim * (size_t) head_dim;
+    if (!ssm_ensure_state(st, layer, elems, host_state_init)) return false;
+    const size_t nq = (size_t) heads * (size_t) state_dim;
+    const size_t nv = (size_t) heads * (size_t) head_dim;
+    const size_t nh = (size_t) heads;
+    const size_t total = 2 * nq + nv + 2 * nh;
+    if (!ensure_buffer(&st.auxbuf, &st.auxcap, total * sizeof(float))) return false;
+    if (!ensure_buffer(&st.ybuf, &st.ycap, nv * sizeof(float))) return false;
+    if (!ensure_pinned(&st.pxbuf, &st.pxcap, total * sizeof(float))) return false;
+    float* pack = (float*) st.pxbuf;
+    std::memcpy(pack, q, nq * sizeof(float));
+    std::memcpy(pack + nq, k, nq * sizeof(float));
+    std::memcpy(pack + 2 * nq, v, nv * sizeof(float));
+    std::memcpy(pack + 2 * nq + nv, beta, nh * sizeof(float));
+    std::memcpy(pack + 2 * nq + nv + nh, g, nh * sizeof(float));
+    GPU_CHECK(cudaMemcpyAsync(st.auxbuf, pack, total * sizeof(float),
+                              cudaMemcpyHostToDevice, 0));
+    const float* aux = (const float*) st.auxbuf;
+    delta_step_kernel<<<(unsigned) heads, 128>>>(
+        (float*) st.ssm_dev[layer], aux, aux + nq, aux + 2 * nq, aux + 2 * nq + nv,
+        aux + 2 * nq + nv + nh, (float*) st.ybuf, (int) head_dim, (int) state_dim);
+    if (cudaGetLastError() != cudaSuccess) return false;
+    GPU_CHECK(cudaMemcpyAsync(out, st.ybuf, nv * sizeof(float), cudaMemcpyDeviceToHost, 0));
+    GPU_CHECK(cudaStreamSynchronize(0));
+    return true;
+}
+
+void sm89_gpu_ssm_to_host(int layer, float* host_state, int64_t elems) {
+    GpuState& st = state();
+    if (!st.ok || layer < 0 || layer >= 128 || st.ssm_dev[layer] == nullptr ||
+        elems <= 0 || (size_t) elems != st.ssm_elems[layer])
+        return;
+    if (cudaMemcpy(host_state, st.ssm_dev[layer], (size_t) elems * sizeof(float),
+                   cudaMemcpyDeviceToHost) != cudaSuccess)
+        std::fprintf(stderr, "sm89-gpu: ssm_to_host failed\n");
+}
+
+void sm89_gpu_ssm_from_host(int layer, const float* host_state, int64_t elems) {
+    GpuState& st = state();
+    if (!st.ok || layer < 0 || layer >= 128 || elems <= 0 || host_state == nullptr) return;
+    if (!ssm_ensure_state(st, layer, (size_t) elems, host_state)) return;
+    if (cudaMemcpy(st.ssm_dev[layer], host_state, (size_t) elems * sizeof(float),
+                   cudaMemcpyHostToDevice) != cudaSuccess)
+        std::fprintf(stderr, "sm89-gpu: ssm_from_host failed\n");
+}
+
+void sm89_gpu_ssm_invalidate(int layer) {
+    GpuState& st = state();
+    if (!st.ok || layer < 0 || layer >= 128 || st.ssm_dev[layer] == nullptr) return;
+    cudaFree(st.ssm_dev[layer]);
+    st.ssm_dev[layer] = nullptr;
+    st.ssm_elems[layer] = 0;
 }
 
 // ---- GPU KV cache + attention (step_batch) ----
