@@ -61,6 +61,7 @@ slots 1135 = predicted 1135 ✓, oracle decode hit rate 54.7%):
 | exact (R=0) | 0/140 | idx 0: golden 13 vs SM89 198 |
 | R3 + derived held (Q8_K activations) | 4/140 | idx 0: golden 13 vs SM89 11 |
 | R3 + held + **float activations, tail-skip from pos 0** | **140/140** | — (two consecutive runs ✓) |
+| same, **GPU build** (float CUDA kernels + CPU float experts) | **140/140** | spec decode 8.8 tok/s in the identity config |
 
 Key findings: the GEN oracle applies tail-skip from position 0 (all
 prompt positions go through verify windows), unlike the HTTP prefill
