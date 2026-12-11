@@ -1647,6 +1647,32 @@ std::vector<uint32_t> step_batch(ModelImpl& st, const ModelConfig& cfg, const ui
             mvb(w.attn_q, mixed.data(), q_all.data());
             mvb(w.idx_q, mixed.data(), iq_all.data());
             const float scale = 1.0f / std::sqrt((float) HD);
+            std::vector<float> qnorm_all((size_t) B * NH * HD);
+            // Phase A1 (parallel over positions): K norm+rope in place on
+            // k_all rows, Q norm into qnorm_all + rope, idx_q norm+rope in
+            // place on iq_all rows. Per-chunk packed scratch.
+            kernels::parallel_for_chunks(B, (int64_t) (B * NH * HD), [&](int64_t b0, int64_t b1) {
+                std::vector<float> packed;
+                for (int64_t b = b0; b < b1; ++b) {
+                    const int64_t pos = pos0 + b;
+                    auto tr = cell_triple(st, pos);
+                    float* kb = k_all.data() + (size_t) b * NKV * HD;
+                    for (int64_t h = 0; h < NKV; ++h)
+                        kernels::rms_norm(kb + h * HD, w.attn_k_norm, kb + h * HD, HD, eps);
+                    rope_heads3(kb, NKV, HD, tr.data(), rope, packed);
+                    float* qb = q_all.data() + (size_t) b * NH * 2 * HD;
+                    float* qn = qnorm_all.data() + (size_t) b * NH * HD;
+                    for (int64_t h = 0; h < NH; ++h)
+                        kernels::rms_norm(qb + h * 2 * HD, w.attn_q_norm, qn + h * HD, HD, eps);
+                    rope_heads3(qn, NH, HD, tr.data(), rope, packed);
+                    float* iq = iq_all.data() + (size_t) b * st.idx_heads * st.idx_dim;
+                    for (int64_t h = 0; h < st.idx_heads; ++h)
+                        kernels::rms_norm(iq + h * st.idx_dim, w.idx_q_norm, iq + h * st.idx_dim,
+                                          st.idx_dim, eps);
+                    rope_heads3(iq, st.idx_heads, st.idx_dim, tr.data(), rope, packed);
+                }
+            });
+            // Phase A2 (sequential): indexer appends + KV appends in order.
             for (int64_t b = 0; b < B; ++b) {
                 const int64_t pos = pos0 + b;
                 const float* idx_raw = idx_raw_all.data() + (size_t) b * st.idx_dim;
@@ -1670,16 +1696,10 @@ std::vector<uint32_t> step_batch(ModelImpl& st, const ModelConfig& cfg, const ui
                     { auto tr = cell_triple(st, pos - (block - 1)); rope_heads3(pooled_new, 1, st.idx_dim, tr.data(), rope, st.packed_one); }
                     ar.pooled.insert(ar.pooled.end(), pooled_new, pooled_new + st.idx_dim);
                 }
-                std::memcpy(st.kcur.data(), k_all.data() + (size_t) b * NKV * HD,
-                            (size_t) NKV * HD * sizeof(float));
-                std::memcpy(st.vcur.data(), v_all.data() + (size_t) b * NKV * HD,
-                            (size_t) NKV * HD * sizeof(float));
-                float* qfull_b = q_all.data() + (size_t) b * NH * 2 * HD;
-                for (int64_t h = 0; h < NKV; ++h)
-                    kernels::rms_norm(st.kcur.data() + h * HD, w.attn_k_norm, st.kcur.data() + h * HD, HD, eps);
-                { auto tr = cell_triple(st, pos); rope_heads3(st.kcur.data(), NKV, HD, tr.data(), rope, st.packed_k); }
-                ar.kcache.insert(ar.kcache.end(), st.kcur.begin(), st.kcur.end());
-                ar.vcache.insert(ar.vcache.end(), st.vcur.begin(), st.vcur.end());
+                const float* kb = k_all.data() + (size_t) b * NKV * HD;
+                const float* vb = v_all.data() + (size_t) b * NKV * HD;
+                ar.kcache.insert(ar.kcache.end(), kb, kb + (size_t) NKV * HD);
+                ar.vcache.insert(ar.vcache.end(), vb, vb + (size_t) NKV * HD);
                 if (pos_snaps) {
                     auto& ap = pos_snaps->attn_pos[(size_t) b][(size_t) l];
                     ap.klen = ar.kcache.size();
@@ -1689,75 +1709,77 @@ std::vector<uint32_t> step_batch(ModelImpl& st, const ModelConfig& cfg, const ui
                     std::memcpy(ap.dead, ar.dead, sizeof(ap.dead));
                     ap.dead_set = ar.dead_set;
                 }
-                for (int64_t h = 0; h < NH; ++h)
-                    kernels::rms_norm(qfull_b + h * 2 * HD, w.attn_q_norm, st.attn_gated.data() + h * HD, HD, eps);
-                { auto tr = cell_triple(st, pos); rope_heads3(st.attn_gated.data(), NH, HD, tr.data(), rope, st.packed_q); }
-                std::memcpy(st.qidx.data(), iq_all.data() + (size_t) b * st.idx_heads * st.idx_dim,
-                            (size_t) st.idx_heads * st.idx_dim * sizeof(float));
-                for (int64_t h = 0; h < st.idx_heads; ++h)
-                    kernels::rms_norm(st.qidx.data() + h * st.idx_dim, w.idx_q_norm,
-                                      st.qidx.data() + h * st.idx_dim, st.idx_dim, eps);
-                { auto tr = cell_triple(st, pos); rope_heads3(st.qidx.data(), st.idx_heads, st.idx_dim, tr.data(), rope, st.packed_iq); }
-                const int64_t n_kv = pos + 1;
-                const int64_t n_bid = n_kv / block;
-                st.block_scores.assign((size_t) n_bid + 1, 0.0f);
-                auto block_score = [&](const float* key) {
-                    float s = 0.0f;
-                    for (int64_t h = 0; h < st.idx_heads; ++h) {
-                        float d = 0.0f;
-                        const float* qh = st.qidx.data() + h * st.idx_dim;
-                        for (int64_t i = 0; i < st.idx_dim; ++i) d += key[i] * qh[i];
-                        if (d > 0.0f) s += d;
-                    }
-                    return s;
-                };
-                for (int64_t bb2 = 0; bb2 < n_bid; ++bb2)
-                    st.block_scores[(size_t) bb2] = block_score(ar.pooled.data() + (size_t) bb2 * st.idx_dim);
-                if (n_kv % block != 0) st.block_scores[(size_t) n_bid] = block_score(ar.dead) + 1e9f;
-                const int64_t width = std::min(n_kv, st.idx_topk + block - 1);
-                st.sel_ids.clear();
-                if (n_kv <= width) {
-                    for (int64_t i = 0; i < n_kv; ++i) st.sel_ids.push_back((int) i);
-                } else {
-                    std::vector<int> ids((size_t) n_kv);
-                    for (int64_t i = 0; i < n_kv; ++i) ids[(size_t) i] = (int) i;
-                    auto cell_score = [&](int cell) { return st.block_scores[(size_t) std::min<int64_t>(cell / block, n_bid)]; };
-                    std::nth_element(ids.begin(), ids.begin() + width, ids.end(), [&](int a2, int b2) {
-                        const float sa = cell_score(a2), sb = cell_score(b2);
-                        if (sa != sb) return sa > sb;
-                        return a2 < b2;
-                    });
-                    ids.resize((size_t) width);
-                    std::sort(ids.begin(), ids.end());
-                    st.sel_ids = std::move(ids);
-                }
-                st.att_scores.assign(st.sel_ids.size(), 0.0f);
-                float* oh_all = attn_out_all.data() + (size_t) b * NH * HD;
-                for (int64_t h = 0; h < NH; ++h) {
-                    const int64_t kvh = h / (NH / NKV);
-                    const float* qh = st.attn_gated.data() + h * HD;
-                    for (size_t j = 0; j < st.sel_ids.size(); ++j) {
-                        const float* kk = ar.kcache.data() + ((size_t) st.sel_ids[j] * NKV + kvh) * HD;
-                        float d = 0.0f;
-                        for (int64_t i = 0; i < HD; ++i) d += qh[i] * kk[i];
-                        st.att_scores[j] = d * scale;
-                    }
-                    kernels::softmax(st.att_scores.data(), (int64_t) st.sel_ids.size());
-                    float* oh = oh_all + h * HD;
-                    std::memset(oh, 0, (size_t) HD * sizeof(float));
-                    for (size_t j = 0; j < st.sel_ids.size(); ++j) {
-                        const float wgt = st.att_scores[j];
-                        if (wgt == 0.0f) continue;
-                        const float* vv = ar.vcache.data() + ((size_t) st.sel_ids[j] * NKV + kvh) * HD;
-                        for (int64_t i = 0; i < HD; ++i) oh[i] += wgt * vv[i];
-                    }
-                    const float* gate_h = qfull_b + h * 2 * HD + HD;
-                    for (int64_t i = 0; i < HD; ++i) oh[i] *= sigmoidf(gate_h[i]);
-                }
-                std::memcpy(attn_gated_all.data() + (size_t) b * NH * HD, oh_all,
-                            (size_t) NH * HD * sizeof(float));
             }
-            mvb(w.attn_output, attn_gated_all.data(), block_out.data());
+            // Phase B (parallel over queries): selection + attention.
+            // KV/pooled prefixes are complete; per-query truncation uses
+            // n_kv = pos_b+1 exactly as sequential decoding.
+            kernels::parallel_for_chunks(B, (int64_t) (B * NH * HD), [&](int64_t b0, int64_t b1) {
+                std::vector<float> block_scores, scores;
+                std::vector<int> sel;
+                for (int64_t b = b0; b < b1; ++b) {
+                    const int64_t pos = pos0 + b;
+                    const float* iq = iq_all.data() + (size_t) b * st.idx_heads * st.idx_dim;
+                    const int64_t n_kv = pos + 1;
+                    const int64_t n_bid = n_kv / block;
+                    block_scores.assign((size_t) n_bid + 1, 0.0f);
+                    auto block_score = [&](const float* key) {
+                        float s = 0.0f;
+                        for (int64_t h = 0; h < st.idx_heads; ++h) {
+                            float d = 0.0f;
+                            const float* qh = iq + h * st.idx_dim;
+                            for (int64_t i = 0; i < st.idx_dim; ++i) d += key[i] * qh[i];
+                            if (d > 0.0f) s += d;
+                        }
+                        return s;
+                    };
+                    for (int64_t bb2 = 0; bb2 < n_bid; ++bb2)
+                        block_scores[(size_t) bb2] = block_score(ar.pooled.data() + (size_t) bb2 * st.idx_dim);
+                    if (n_kv % block != 0) block_scores[(size_t) n_bid] = block_score(ar.dead) + 1e9f;
+                    const int64_t width = std::min(n_kv, st.idx_topk + block - 1);
+                    sel.clear();
+                    if (n_kv <= width) {
+                        for (int64_t i = 0; i < n_kv; ++i) sel.push_back((int) i);
+                    } else {
+                        std::vector<int> ids((size_t) n_kv);
+                        for (int64_t i = 0; i < n_kv; ++i) ids[(size_t) i] = (int) i;
+                        auto cell_score = [&](int cell) { return block_scores[(size_t) std::min<int64_t>(cell / block, n_bid)]; };
+                        std::nth_element(ids.begin(), ids.begin() + width, ids.end(), [&](int a2, int b2) {
+                            const float sa = cell_score(a2), sb = cell_score(b2);
+                            if (sa != sb) return sa > sb;
+                            return a2 < b2;
+                        });
+                        ids.resize((size_t) width);
+                        std::sort(ids.begin(), ids.end());
+                        sel = std::move(ids);
+                    }
+                    scores.assign(sel.size(), 0.0f);
+                    float* oh_all = attn_out_all.data() + (size_t) b * NH * HD;
+                    const float* qn = qnorm_all.data() + (size_t) b * NH * HD;
+                    const float* qfull_b = q_all.data() + (size_t) b * NH * 2 * HD;
+                    for (int64_t h = 0; h < NH; ++h) {
+                        const int64_t kvh = h / (NH / NKV);
+                        const float* qh = qn + h * HD;
+                        for (size_t j = 0; j < sel.size(); ++j) {
+                            const float* kk = ar.kcache.data() + ((size_t) sel[j] * NKV + kvh) * HD;
+                            float d = 0.0f;
+                            for (int64_t i = 0; i < HD; ++i) d += qh[i] * kk[i];
+                            scores[j] = d * scale;
+                        }
+                        kernels::softmax(scores.data(), (int64_t) sel.size());
+                        float* oh = oh_all + h * HD;
+                        std::memset(oh, 0, (size_t) HD * sizeof(float));
+                        for (size_t j = 0; j < sel.size(); ++j) {
+                            const float wgt = scores[j];
+                            if (wgt == 0.0f) continue;
+                            const float* vv = ar.vcache.data() + ((size_t) sel[j] * NKV + kvh) * HD;
+                            for (int64_t i = 0; i < HD; ++i) oh[i] += wgt * vv[i];
+                        }
+                        const float* gate_h = qfull_b + h * 2 * HD + HD;
+                        for (int64_t i = 0; i < HD; ++i) oh[i] *= sigmoidf(gate_h[i]);
+                    }
+                }
+            });
+            mvb(w.attn_output, attn_out_all.data(), block_out.data());
         }
 
         kernels::parallel_for_chunks(B, (int64_t) (B * N), [&](int64_t b0, int64_t b1) {
