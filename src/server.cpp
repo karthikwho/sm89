@@ -542,15 +542,16 @@ int read_request(int fd, Request& req) {
 // ------------------------------------------------------------ prompt shaping
 
 struct ChatMsg {
-    std::string role;     // system | user | assistant | tool
-    std::string content;  // plain text
+    std::string role;       // system | user | assistant | tool
+    std::string content;    // plain text
+    std::string reasoning;  // reasoning_content / thinking blocks (assistant history)
 };
 
 // Extracts plain text from an OpenAI/Anthropic `content` value: a string, or
 // an array of parts ({type:"text",text}, image parts -> vision placeholder,
-// Anthropic tool_result blocks -> their nested content, thinking blocks are
-// dropped in v1). Returns false on a shape we cannot handle.
-bool content_to_text(const Json& content, std::string& out) {
+// Anthropic tool_result blocks -> their nested content, thinking blocks ->
+// `reasoning_out` when given). Returns false on a shape we cannot handle.
+bool content_to_text(const Json& content, std::string& out, std::string* reasoning_out = nullptr) {
     out.clear();
     if (content.type == Json::Type::Null) return true;
     if (content.is_str()) {
@@ -574,49 +575,208 @@ bool content_to_text(const Json& content, std::string& out) {
         } else if (t == "tool_result") {
             std::string inner;
             if (const Json* inner_content = part.find("content")) {
-                if (!content_to_text(*inner_content, inner)) return false;
+                if (!content_to_text(*inner_content, inner, reasoning_out)) return false;
             }
             out += inner;
+        } else if (t == "thinking" || t == "reasoning") {
+            if (reasoning_out) {
+                if (const Json* th = part.find("thinking"); th && th->is_str()) *reasoning_out += th->str;
+                if (const Json* th = part.find("text"); th && th->is_str()) *reasoning_out += th->str;
+            }
         }
-        // thinking blocks and anything else: ignored in v1.
+        // anything else: ignored in v1.
     }
     return true;
 }
 
-// Hand-rolled ChatML for the common subset of the model's chat template:
-// leading system/developer messages are merged into one system turn, each
-// remaining turn is "<|im_start|>role\ncontent<|im_end|>\n" (content
-// trimmed, assistant turns carry the template's empty <think> block, tool
-// turns become a user turn wrapping <tool_response>), and generation opens
-// with "<|im_start|>assistant\n<think>\n".
-std::string render_chat_prompt(const std::vector<ChatMsg>& msgs) {
-    std::string out;
-    size_t i = 0;
-    std::string merged_system;
-    while (i < msgs.size() && (msgs[i].role == "system" || msgs[i].role == "developer")) {
-        std::string c = trim(msgs[i].content);
-        if (!c.empty()) {
-            if (!merged_system.empty()) merged_system += "\n";
-            merged_system += c;
+// Compact JSON dump in Python json.dumps style (", " / ": " separators),
+// for rendering tool schemas the way Basalt's Jinja `tojson` does.
+std::string json_dump(const Json& v) {
+    switch (v.type) {
+        case Json::Type::Null: return "null";
+        case Json::Type::Bool: return v.boolean ? "true" : "false";
+        case Json::Type::Num: {
+            if (std::isfinite(v.num) && std::floor(v.num) == v.num && std::fabs(v.num) < 1e15)
+                return std::to_string((long long) v.num);
+            char buf[40];
+            std::snprintf(buf, sizeof(buf), "%.17g", v.num);
+            return buf;
         }
-        ++i;
-    }
-    if (!merged_system.empty()) {
-        out += "<|im_start|>system\n" + merged_system + "<|im_end|>\n";
-    }
-    for (; i < msgs.size(); ++i) {
-        const std::string content = trim(msgs[i].content);
-        if (msgs[i].role == "assistant") {
-            out += "<|im_start|>assistant\n<think>\n\n</think>\n\n" + content + "<|im_end|>\n";
-        } else if (msgs[i].role == "tool") {
-            out += "<|im_start|>user\n<tool_response>\n" + content + "\n</tool_response><|im_end|>\n";
-        } else if (msgs[i].role == "system" || msgs[i].role == "developer") {
-            out += "<|im_start|>system\n" + content + "<|im_end|>\n";
-        } else {  // user (validated earlier)
-            out += "<|im_start|>user\n" + content + "<|im_end|>\n";
+        case Json::Type::Str: return json_escape(v.str);
+        case Json::Type::Arr: {
+            std::string out = "[";
+            for (size_t i = 0; i < v.arr.size(); ++i) {
+                if (i) out += ", ";
+                out += json_dump(v.arr[i]);
+            }
+            return out + "]";
+        }
+        case Json::Type::Obj: {
+            std::string out = "{";
+            for (size_t i = 0; i < v.obj.size(); ++i) {
+                if (i) out += ", ";
+                out += json_escape(v.obj[i].first) + ": " + json_dump(v.obj[i].second);
+            }
+            return out + "}";
         }
     }
-    out += "<|im_start|>assistant\n<think>\n";
+    return "null";
+}
+
+// ---- effort resolution (Basalt serve/frontend.py + Qwen dialect) ----
+// Template vocabulary: xhigh | high | low | off (default high).
+// Dialect mapping: max->xhigh, medium->high (no native medium), minimal->off.
+struct ChatOpts {
+    std::string effort = "high";
+    bool preserve_thinking = true;
+    const Json* tools = nullptr;  // body "tools" array, if present
+};
+
+std::string map_effort_word(const std::string& raw) {
+    std::string s = to_lower(trim(raw));
+    if (s == "off" || s == "minimal" || s == "none") return "off";
+    if (s == "max" || s == "xhigh") return "xhigh";
+    if (s == "high" || s == "medium") return "high";
+    if (s == "low") return "low";
+    return "";
+}
+
+std::string effort_from_budget(double b) { return b <= 2048.0 ? "low" : "high"; }
+
+const Json* obj_field(const Json* obj, const char* key) {
+    return (obj && obj->is_obj()) ? obj->find(key) : nullptr;
+}
+
+bool bool_field(const Json* obj, const char* key, bool* present = nullptr) {
+    const Json* v = obj_field(obj, key);
+    if (present) *present = v && v->is_bool();
+    return v && v->is_bool() && v->boolean;
+}
+
+std::string str_field(const Json* obj, const char* key) {
+    const Json* v = obj_field(obj, key);
+    return (v && v->is_str()) ? v->str : std::string();
+}
+
+double num_field(const Json* obj, const char* key, bool* present = nullptr) {
+    const Json* v = obj_field(obj, key);
+    if (present) *present = v && v->is_num();
+    return (v && v->is_num()) ? v->num : 0.0;
+}
+
+ChatOpts resolve_effort_openai(const Json& body) {
+    ChatOpts o;
+    const Json* etk = body.find("chat_template_kwargs");
+    bool present = false;
+    bool off = false;
+    if (bool_field(&body, "enable_thinking", &present) == false && present) off = true;
+    if (bool_field(etk, "enable_thinking", &present) == false && present) off = true;
+    if (str_field(obj_field(&body, "thinking"), "type") == "disabled") off = true;
+    if (bool_field(etk, "preserve_thinking", &present)) o.preserve_thinking = true;
+    else if (present) o.preserve_thinking = false;
+    if (bool_field(&body, "preserve_thinking", &present)) o.preserve_thinking = true;
+    else if (present) o.preserve_thinking = false;
+    if (off) {
+        o.effort = "off";
+        return o;
+    }
+    std::string cand = str_field(etk, "reasoning_effort");
+    if (cand.empty()) cand = str_field(&body, "reasoning_effort");
+    if (cand.empty()) cand = str_field(obj_field(&body, "reasoning"), "effort");
+    std::string mapped = cand.empty() ? std::string() : map_effort_word(cand);
+    if (!mapped.empty()) {
+        o.effort = mapped;
+        return o;
+    }
+    bool p = false;
+    double b = num_field(&body, "reasoning_budget_tokens", &p);
+    if (!p) b = num_field(&body, "thinking_budget_tokens", &p);
+    if (!p) b = num_field(&body, "reasoning_budget", &p);
+    if (p) o.effort = effort_from_budget(b);
+    return o;
+}
+
+ChatOpts resolve_effort_anthropic(const Json& body) {
+    ChatOpts o;
+    const Json* thinking = body.find("thinking");
+    if (str_field(thinking, "type") == "disabled") {
+        o.effort = "off";
+        return o;
+    }
+    bool present = false;
+    if (bool_field(&body, "enable_thinking", &present) == false && present) {
+        o.effort = "off";
+        return o;
+    }
+    std::string cand = str_field(obj_field(&body, "output_config"), "effort");
+    std::string mapped = cand.empty() ? std::string() : map_effort_word(cand);
+    if (!mapped.empty()) {
+        o.effort = mapped;
+        return o;
+    }
+    double b = num_field(thinking, "budget_tokens", &present);
+    if (present) o.effort = effort_from_budget(b);
+    return o;
+}
+
+// Pack template render_tools macro (tokenizer/chat_template.jinja:55-71).
+std::string render_tools_block(const Json& tools) {
+    std::string out =
+        "# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
+        "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n";
+    for (const Json& tool : tools.arr) {
+        const Json* type = obj_field(&tool, "type");
+        const Json* fn = obj_field(&tool, "function");
+        if (type && type->is_str() && type->str == "function" && fn) {
+            out += json_dump(tool);
+        } else {
+            Json wrap;
+            wrap.type = Json::Type::Obj;
+            Json t;
+            t.type = Json::Type::Str;
+            t.str = "function";
+            Json f;
+            f.type = Json::Type::Obj;
+            f.obj = {{"type", t}, {"function", fn ? *fn : tool}};
+            out += json_dump(f);
+        }
+        out += "\n";
+    }
+    out += "</tools>\n\nIf you choose to call a function, use exactly this format:\n"
+           "<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n"
+           "{parameter-value}\n</parameter>\n</function>\n</tool_call>";
+    return out;
+}
+
+// Pack-template-faithful rendering for the text subset (verified against
+// the live Basalt server by token counts: france-off 36, coding 58,
+// trap 71). Deviations (documented): tool-result ordering sorts text-only
+// runs by tool_call_id (we preserve order); assistant history tool_calls
+// are not rendered; images render the pad placeholder (no vision yet).
+std::string render_chat_prompt(const std::vector<ChatMsg>& msgs, const ChatOpts& opts) {
+    std::string out = "<|im_start|>system\nReasoning effort is set to " + opts.effort + ".";
+    if (opts.tools && opts.tools->is_arr() && !opts.tools->arr.empty())
+        out += "\n\n" + render_tools_block(*opts.tools);
+    out += "<|im_end|>\n";
+    int64_t last_user = -1;
+    for (size_t i = 0; i < msgs.size(); ++i)
+        if (msgs[i].role == "user") last_user = (int64_t) i;
+    for (size_t i = 0; i < msgs.size(); ++i) {
+        const ChatMsg& m = msgs[i];
+        std::string role = m.role == "developer" ? "system" : m.role;
+        if (role == "system" || role == "user") {
+            out += "<|im_start|>" + role + "\n" + m.content + "<|im_end|>\n";
+        } else if (role == "assistant") {
+            std::string reasoning =
+                (!opts.preserve_thinking && (int64_t) i < last_user) ? std::string() : trim(m.reasoning);
+            out += "<|im_start|>assistant\n<think>" + reasoning + "</think>" + trim(m.content) +
+                   "<|im_end|>\n";
+        } else if (role == "tool") {
+            out += "<|im_start|>tool\n" + m.content + "\n<|im_end|>\n";
+        }
+    }
+    out += "<|im_start|>assistant\n<think>";
+    if (opts.effort == "off") out += "</think>";
     return out;
 }
 
@@ -639,10 +799,12 @@ bool parse_messages(const Json& arr, std::vector<ChatMsg>& msgs, std::string& er
         const Json* content = m.find("content");
         ChatMsg msg;
         msg.role = r;
-        if (content && !content_to_text(*content, msg.content)) {
+        if (content && !content_to_text(*content, msg.content, &msg.reasoning)) {
             error = "unsupported content shape for role " + r;
             return false;
         }
+        if (const Json* rc = m.find("reasoning_content"); rc && rc->is_str()) msg.reasoning += rc->str;
+        if (const Json* rc = m.find("reasoning"); rc && rc->is_str()) msg.reasoning += rc->str;
         msgs.push_back(std::move(msg));
     }
     return true;
@@ -736,14 +898,115 @@ void handle_models(ServerCtx& ctx, int fd) {
     send_json(fd, 200, body);
 }
 
+// ---- think-block splitting (Basalt Qwen dialect reasoning_close
+// "\n</think>\n\n": reasoning precedes the closer, content follows it) ----
+struct SplitText {
+    std::string reasoning;
+    std::string content;
+};
+
+std::string strip_trailing_newlines(std::string s) {
+    while (!s.empty() && s.back() == '\n') s.pop_back();
+    return s;
+}
+std::string strip_leading_newlines(const std::string& s) {
+    size_t i = 0;
+    while (i < s.size() && s[i] == '\n') ++i;
+    return s.substr(i);
+}
+
+SplitText split_think_text(const std::string& raw, bool effort_off) {
+    size_t pos = raw.find("</think>");
+    if (pos == std::string::npos) {
+        if (effort_off) return {"", raw};
+        return {strip_trailing_newlines(raw), ""};
+    }
+    std::string reasoning = raw.substr(0, pos);
+    if (reasoning.rfind("<think>", 0) == 0) reasoning = reasoning.substr(7);
+    reasoning = strip_trailing_newlines(reasoning);
+    return {reasoning, strip_leading_newlines(raw.substr(pos + 8))};
+}
+
+// Streaming splitter: feeds decoded pieces, emits (text, is_reasoning).
+// Holds back a suffix that could be a prefix of the closer so a tag split
+// across tokens is never emitted half-way.
+class ThinkSplitter {
+  public:
+    explicit ThinkSplitter(bool in_think) : in_think_(in_think) {}
+    bool in_think() const { return in_think_; }
+
+    template <typename Emit>
+    void feed(const std::string& piece, Emit&& emit) {
+        buf_ += piece;
+        drain(emit, false);
+    }
+    template <typename Emit>
+    void flush(Emit&& emit) {
+        drain(emit, true);
+    }
+
+  private:
+    template <typename Emit>
+    void drain(Emit& emit, bool final) {
+        for (;;) {
+            if (!in_think_) {
+                if (!content_started_) {
+                    size_t i = 0;
+                    while (i < buf_.size() && buf_[i] == '\n') ++i;
+                    buf_.erase(0, i);
+                    if (buf_.empty()) return;
+                    content_started_ = true;
+                }
+                if (buf_.empty()) return;
+                emit(buf_, false);
+                buf_.clear();
+                return;
+            }
+            const std::string closer = "\n</think>";
+            size_t pos = buf_.find(closer);
+            size_t tag_len = closer.size();
+            if (pos == std::string::npos) {
+                pos = buf_.find("</think>");
+                tag_len = 8;
+            }
+            if (pos != std::string::npos) {
+                std::string reasoning = strip_trailing_newlines(buf_.substr(0, pos));
+                if (!reasoning.empty()) emit(reasoning, true);
+                buf_.erase(0, pos + tag_len);
+                in_think_ = false;
+                continue;
+            }
+            if (final) {
+                emit(buf_, true);
+                buf_.clear();
+                return;
+            }
+            // Hold back the longest suffix that is a prefix of the closer.
+            size_t hold = 0;
+            for (size_t k = 1; k <= 8 && k <= buf_.size(); ++k) {
+                if (buf_.compare(buf_.size() - k, k, closer, 0, k) == 0) hold = k;
+            }
+            if (hold >= buf_.size()) return;
+            emit(buf_.substr(0, buf_.size() - hold), true);
+            buf_.erase(0, buf_.size() - hold);
+            return;
+        }
+    }
+    bool in_think_;
+    bool content_started_ = false;
+    std::string buf_;
+};
+
 void openai_nonstream(int fd, const ServerCtx& ctx, const std::string& id, int64_t created,
-                      const GenOutcome& outcome, size_t prompt_tokens) {
-    std::string text = decode_ids(ctx, outcome.ids);
+                      const GenOutcome& outcome, size_t prompt_tokens, const SplitText& split) {
     size_t completion_tokens = filter_ids(ctx, outcome.ids).size();
+    std::string msg = "{\"role\":\"assistant\",\"content\":" + json_escape(split.content);
+    if (!split.reasoning.empty()) msg += ",\"reasoning_content\":" + json_escape(split.reasoning);
+    msg += "}";
     std::string body = "{\"id\":" + json_escape(id) +
                        ",\"object\":\"chat.completion\",\"created\":" + std::to_string(created) +
-                       ",\"model\":\"" + kModelId + "\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":" +
-                       json_escape(text) + "},\"finish_reason\":" + json_escape(outcome.finish_reason) +
+                       ",\"model\":\"" + kModelId + "\",\"choices\":[{\"index\":0,\"message\":" + msg +
+                       ",\"finish_reason\":" + json_escape(outcome.finish_reason) +
                        "}],\"usage\":{\"prompt_tokens\":" + std::to_string(prompt_tokens) +
                        ",\"completion_tokens\":" + std::to_string(completion_tokens) +
                        ",\"total_tokens\":" + std::to_string(prompt_tokens + completion_tokens) + "}}";
@@ -751,14 +1014,17 @@ void openai_nonstream(int fd, const ServerCtx& ctx, const std::string& id, int64
 }
 
 void anthropic_nonstream(int fd, const ServerCtx& ctx, const std::string& id, const GenOutcome& outcome,
-                         size_t prompt_tokens) {
-    std::string text = decode_ids(ctx, outcome.ids);
+                         size_t prompt_tokens, const SplitText& split) {
     size_t completion_tokens = filter_ids(ctx, outcome.ids).size();
     std::string stop = outcome.finish_reason == "stop" ? "end_turn" : "max_tokens";
+    std::string blocks;
+    if (!split.reasoning.empty())
+        blocks += "{\"type\":\"thinking\",\"thinking\":" + json_escape(split.reasoning) + "},";
+    blocks += "{\"type\":\"text\",\"text\":" + json_escape(split.content) + "}";
     std::string body = "{\"id\":" + json_escape(id) +
                        ",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"" + kModelId +
-                       "\",\"content\":[{\"type\":\"text\",\"text\":" + json_escape(text) +
-                       "}],\"stop_reason\":" + json_escape(stop) +
+                       "\",\"content\":[" + blocks +
+                       "],\"stop_reason\":" + json_escape(stop) +
                        ",\"stop_sequence\":null,\"usage\":{\"input_tokens\":" + std::to_string(prompt_tokens) +
                        ",\"output_tokens\":" + std::to_string(completion_tokens) + "}}";
     send_json(fd, 200, body);
@@ -808,7 +1074,9 @@ void handle_chat_completions(ServerCtx& ctx, int fd, const std::string& body_tex
         send_error(fd, 400, "max_tokens must not be negative");
         return;
     }
-    const std::string prompt_text = render_chat_prompt(msgs);
+    ChatOpts opts = resolve_effort_openai(body);
+    opts.tools = body.find("tools");
+    const std::string prompt_text = render_chat_prompt(msgs, opts);
     const std::vector<uint32_t> prompt_ids = ctx.tok.encode(prompt_text);
     const int64_t max_new64 = clamp_max_new(ctx, fd, prompt_ids, want);
     if (max_new64 < 0) return;
@@ -833,17 +1101,25 @@ void handle_chat_completions(ServerCtx& ctx, int fd, const std::string& body_tex
             outcome = finish_of(ctx.model.generate(prompt_ids, max_new), max_new);
         }
         headers_sent = true;
-        openai_nonstream(fd, ctx, id, created, outcome, prompt_tokens);
+        openai_nonstream(fd, ctx, id, created, outcome, prompt_tokens,
+                         split_think_text(decode_ids(ctx, outcome.ids), opts.effort == "off"));
         return;
     }
 
     if (!send_sse_headers(fd)) return;
     headers_sent = true;
     bool alive = send_sse(fd, "", chunk("{\"role\":\"assistant\",\"content\":\"\"}", nullptr));
-    GenOutcome outcome = run_generation(ctx, prompt_ids, max_new, [&fd, &alive, &chunk](const std::string& piece) {
-        if (!alive) return;
-        alive = send_sse(fd, "", chunk("{\"content\":" + json_escape(piece) + "}", nullptr));
+    ThinkSplitter splitter(opts.effort != "off");
+    auto emit_piece = [&fd, &alive, &chunk](const std::string& piece, bool is_reasoning) {
+        if (!alive || piece.empty()) return;
+        std::string delta = is_reasoning ? "{\"reasoning_content\":" + json_escape(piece) + "}"
+                                         : "{\"content\":" + json_escape(piece) + "}";
+        alive = send_sse(fd, "", chunk(delta, nullptr));
+    };
+    GenOutcome outcome = run_generation(ctx, prompt_ids, max_new, [&splitter, &emit_piece](const std::string& piece) {
+        splitter.feed(piece, emit_piece);
     });
+    splitter.flush(emit_piece);
     if (alive) {
         size_t completion_tokens = filter_ids(ctx, outcome.ids).size();
         std::string last =
@@ -878,7 +1154,7 @@ void handle_messages(ServerCtx& ctx, int fd, const std::string& body_text, bool&
             send_error(fd, 400, "unsupported system content shape");
             return;
         }
-        if (!trim(text).empty()) msgs.push_back(ChatMsg{"system", text});
+        if (!trim(text).empty()) msgs.push_back(ChatMsg{"system", text, ""});
     }
     std::string error;
     std::vector<ChatMsg> rest;
@@ -891,7 +1167,6 @@ void handle_messages(ServerCtx& ctx, int fd, const std::string& body_text, bool&
             send_error(fd, 400, "use the top-level system field, not a system message");
             return;
         }
-        if (m.role == "tool") m.role = "user";
         msgs.push_back(std::move(m));
     }
     const bool stream = requested_stream(body);
@@ -900,7 +1175,8 @@ void handle_messages(ServerCtx& ctx, int fd, const std::string& body_text, bool&
         send_error(fd, 400, "max_tokens must not be negative");
         return;
     }
-    const std::vector<uint32_t> prompt_ids = ctx.tok.encode(render_chat_prompt(msgs));
+    ChatOpts opts = resolve_effort_anthropic(body);
+    const std::vector<uint32_t> prompt_ids = ctx.tok.encode(render_chat_prompt(msgs, opts));
     const int64_t max_new64 = clamp_max_new(ctx, fd, prompt_ids, want);
     if (max_new64 < 0) return;
     const int max_new = (int) std::min<int64_t>(max_new64, 1 << 30);
@@ -923,7 +1199,8 @@ void handle_messages(ServerCtx& ctx, int fd, const std::string& body_text, bool&
             outcome = finish_of(ctx.model.generate(prompt_ids, max_new), max_new);
         }
         headers_sent = true;
-        anthropic_nonstream(fd, ctx, id, outcome, prompt_tokens);
+        anthropic_nonstream(fd, ctx, id, outcome, prompt_tokens,
+                            split_think_text(decode_ids(ctx, outcome.ids), opts.effort == "off"));
         return;
     }
 
@@ -931,17 +1208,50 @@ void handle_messages(ServerCtx& ctx, int fd, const std::string& body_text, bool&
     headers_sent = true;
     bool alive = send_sse(fd, "message_start", message_start());
     alive = alive && send_sse(fd, "ping", "{\"type\":\"ping\"}");
-    alive = alive && send_sse(fd, "content_block_start",
-                              "{\"type\":\"content_block_start\",\"index\":0,"
-                              "\"content_block\":{\"type\":\"text\",\"text\":\"\"}}");
-    GenOutcome outcome = run_generation(ctx, prompt_ids, max_new, [&fd, &alive](const std::string& piece) {
-        if (!alive) return;
-        alive = send_sse(fd, "content_block_delta",
-                         "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":" +
-                             json_escape(piece) + "}}");
+    const bool thinking = opts.effort != "off";
+    int block_idx = 0;
+    bool text_block_open = !thinking;
+    if (thinking) {
+        alive = alive && send_sse(fd, "content_block_start",
+                                  "{\"type\":\"content_block_start\",\"index\":0,"
+                                  "\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}");
+    } else {
+        alive = alive && send_sse(fd, "content_block_start",
+                                  "{\"type\":\"content_block_start\",\"index\":0,"
+                                  "\"content_block\":{\"type\":\"text\",\"text\":\"\"}}");
+    }
+    ThinkSplitter splitter(thinking);
+    auto emit_piece = [&fd, &alive, &block_idx, &text_block_open](const std::string& piece, bool is_reasoning) {
+        if (!alive || piece.empty()) return;
+        if (!is_reasoning && !text_block_open) {
+            alive = send_sse(fd, "content_block_stop",
+                             "{\"type\":\"content_block_stop\",\"index\":" + std::to_string(block_idx) + "}");
+            if (!alive) return;
+            ++block_idx;
+            text_block_open = true;
+            alive = send_sse(fd, "content_block_start",
+                             "{\"type\":\"content_block_start\",\"index\":" + std::to_string(block_idx) +
+                                 ",\"content_block\":{\"type\":\"text\",\"text\":\"\"}}");
+            if (!alive) return;
+        }
+        if (is_reasoning) {
+            alive = send_sse(fd, "content_block_delta",
+                             "{\"type\":\"content_block_delta\",\"index\":" + std::to_string(block_idx) +
+                                 ",\"delta\":{\"type\":\"thinking_delta\",\"thinking\":" +
+                                 json_escape(piece) + "}}");
+        } else {
+            alive = send_sse(fd, "content_block_delta",
+                             "{\"type\":\"content_block_delta\",\"index\":" + std::to_string(block_idx) +
+                                 ",\"delta\":{\"type\":\"text_delta\",\"text\":" + json_escape(piece) + "}}");
+        }
+    };
+    GenOutcome outcome = run_generation(ctx, prompt_ids, max_new, [&splitter, &emit_piece](const std::string& piece) {
+        splitter.feed(piece, emit_piece);
     });
+    splitter.flush(emit_piece);
     if (alive) {
-        alive = send_sse(fd, "content_block_stop", "{\"type\":\"content_block_stop\",\"index\":0}");
+        alive = send_sse(fd, "content_block_stop",
+                         "{\"type\":\"content_block_stop\",\"index\":" + std::to_string(block_idx) + "}");
     }
     if (alive) {
         const std::string stop = outcome.finish_reason == "stop" ? "end_turn" : "max_tokens";

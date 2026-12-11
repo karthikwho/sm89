@@ -316,7 +316,10 @@ def tier_b(args):
     with open(os.path.join(HERE, "probes.json")) as f:
         probes = json.load(f)["probes"]
     results = {}
+    only = set(args.only.split(",")) if args.only else None
     for probe in probes:
+        if only and probe["name"] not in only:
+            continue
         name = probe["name"]
         payload = dict(probe["payload"])
         if probe.get("vision"):
@@ -450,6 +453,7 @@ def main():
     p.add_argument("--sm89-url", default="http://127.0.0.1:8092")
     p.add_argument("--vision", action="store_true")
     p.add_argument("--longctx", action="store_true")
+    p.add_argument("--only", default=None, help="comma-separated probe names")
     p = sub.add_parser("tier-b-capture-basalt")
     p.add_argument("--basalt-url", default="http://127.0.0.1:8090")
     p.add_argument("--only", default=None, help="comma-separated probe names")
