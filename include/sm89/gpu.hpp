@@ -11,6 +11,12 @@
 bool sm89_gpu_matvec(uint32_t type, const uint8_t* w, int64_t rows, int64_t cols,
                      const float* x, float* y);
 
+// Batched dense matvec: y_batch[b] = W * x_batch[b], x_batch [B][cols],
+// y_batch [B][rows]. Warps are interleaved by row so weight rows fetched
+// for one batch element serve the others from L2.
+bool sm89_gpu_matvec_batch(uint32_t type, const uint8_t* w, int64_t rows, int64_t cols,
+                           const float* x_batch, int64_t n_batch, float* y_batch);
+
 // Grouped expert matvec: computes, for each of n_exp experts,
 // y[i] = W_{ids[i]} * x_i where W_e is the rows_per x cols submatrix at
 // base + e * expert_stride_bytes. x_stride_elems == 0 means every expert

@@ -61,26 +61,30 @@ __device__ inline float warp_reduce_sum(float v) {
     return v;
 }
 
-// y[row] = dot(W_row, x), Q8_0 packed weights, float activations.
+// y[b*rows+row] = dot(W_row, x_b), Q8_0 packed weights, float activations.
+// Warp idx = row*nbatch + b (consecutive warps share a weight row -> L2).
 __global__ void matvec_q8_0_kernel(const uint8_t* __restrict__ W,
                                    const float* __restrict__ x,
                                    float* __restrict__ y,
-                                   int rows, int cols, int row_bytes) {
+                                   int rows, int cols, int row_bytes, int nbatch) {
     const int lane = threadIdx.x & 31;
     const int warp = (blockIdx.x * (blockDim.x >> 5)) + (threadIdx.x >> 5);
-    if (warp >= rows) return;
-    const uint8_t* row = W + (size_t)warp * row_bytes;
+    const int row = warp / nbatch;
+    const int bb = warp - row * nbatch;
+    if (row >= rows) return;
+    const float* xi = x + (size_t)bb * cols;
+    const uint8_t* wrow = W + (size_t)row * row_bytes;
     float acc = 0.0f;
     const int nb = cols >> 5;
 #pragma unroll 4
     for (int b = 0; b < nb; ++b) {
-        const uint8_t* blk = row + (size_t)b * 34;
+        const uint8_t* blk = wrow + (size_t)b * 34;
         const float d = __half2float(*reinterpret_cast<const __half*>(blk));
         const int8_t q = __ldg(((const int8_t*)blk) + 2 + lane);
-        acc = fmaf(d * (float)q, __ldg(x + b * 32 + lane), acc);
+        acc = fmaf(d * (float)q, __ldg(xi + b * 32 + lane), acc);
     }
     acc = warp_reduce_sum(acc);
-    if (lane == 0) y[warp] = acc;
+    if (lane == 0) y[(size_t)bb * rows + row] = acc;
 }
 
 // Block-per-row Q8_0 for small row counts (e.g. 260x8192): 8 warps share a
@@ -88,9 +92,11 @@ __global__ void matvec_q8_0_kernel(const uint8_t* __restrict__ W,
 __global__ void matvec_q8_0_block_kernel(const uint8_t* __restrict__ W,
                                          const float* __restrict__ x,
                                          float* __restrict__ y,
-                                         int rows, int cols, int row_bytes) {
-    const int row = blockIdx.x;
+                                         int rows, int cols, int row_bytes, int nbatch) {
+    const int row = blockIdx.x / nbatch;
+    const int bb = blockIdx.x - row * nbatch;
     if (row >= rows) return;
+    const float* xi = x + (size_t)bb * cols;
     const uint8_t* Wrow = W + (size_t)row * row_bytes;
     float acc = 0.0f;
     for (int e = threadIdx.x; e < cols; e += (int)blockDim.x) {
@@ -98,7 +104,7 @@ __global__ void matvec_q8_0_block_kernel(const uint8_t* __restrict__ W,
         const uint8_t* bp = Wrow + (size_t)blk * 34;
         const float d = __half2float(*reinterpret_cast<const __half*>(bp));
         const int8_t q = __ldg(((const int8_t*)bp) + 2 + (e & 31));
-        acc = fmaf(d * (float)q, __ldg(x + e), acc);
+        acc = fmaf(d * (float)q, __ldg(xi + e), acc);
     }
     __shared__ float red[8];
     const int lane = threadIdx.x & 31;
@@ -109,23 +115,26 @@ __global__ void matvec_q8_0_block_kernel(const uint8_t* __restrict__ W,
     if (warp == 0) {
         float v = (lane < 8) ? red[lane] : 0.0f;
         v = warp_reduce_sum(v);
-        if (lane == 0) y[row] = v;
+        if (lane == 0) y[(size_t)bb * rows + row] = v;
     }
 }
 
-// y[row] = dot(W_row, x), Q6_K packed weights, float activations.
+// y[b*rows+row] = dot(W_row, x_b), Q6_K packed weights, float activations.
 __global__ void matvec_q6_k_kernel(const uint8_t* __restrict__ W,
                                    const float* __restrict__ x,
                                    float* __restrict__ y,
-                                   int rows, int cols, int row_bytes) {
+                                   int rows, int cols, int row_bytes, int nbatch) {
     const int lane = threadIdx.x & 31;
     const int warp = (blockIdx.x * (blockDim.x >> 5)) + (threadIdx.x >> 5);
-    if (warp >= rows) return;
-    const uint8_t* row = W + (size_t)warp * row_bytes;
+    const int row = warp / nbatch;
+    const int bb = warp - row * nbatch;
+    if (row >= rows) return;
+    const float* xi = x + (size_t)bb * cols;
+    const uint8_t* wrow = W + (size_t)row * row_bytes;
     float acc = 0.0f;
     const int nb = cols >> 8;
     for (int b = 0; b < nb; ++b) {
-        const uint8_t* blk = row + (size_t)b * 210;
+        const uint8_t* blk = wrow + (size_t)b * 210;
         uint16_t dbits;
         if (lane == 0) __builtin_memcpy(&dbits, blk + 208, 2);
         dbits = (uint16_t)__shfl_sync(0xffffffffu, (int)dbits, 0);
@@ -142,11 +151,11 @@ __global__ void matvec_q6_k_kernel(const uint8_t* __restrict__ W,
             const int qlc = (ql[a * 64 + hi * 32 + within] >> (4 * s)) & 0xF;
             const int qhc = (qh[a * 32 + within] >> (2 * (chunk & 3))) & 0x3;
             const float val = (float)((qlc | (qhc << 4)) - 32) * (float)sc[p >> 4] * d;
-            acc += val * x[b * 256 + p];
+            acc += val * xi[b * 256 + p];
         }
     }
     acc = warp_reduce_sum(acc);
-    if (lane == 0) y[warp] = acc;
+    if (lane == 0) y[(size_t)bb * rows + row] = acc;
 }
 
 // y[row] = dot(W_row, x), IQ4_XS packed weights, float activations.
@@ -339,6 +348,7 @@ struct GpuState {
         void* dev = nullptr;
         size_t bytes = 0;
         uint32_t type = 0;
+        uint64_t fp = 0;     // content fingerprint (first/last 64B) — guards ptr+size aliasing after free/realloc
         uint64_t last = 0;   // LRU tick (expert entries only are evictable)
         bool expert = false;
     };
@@ -422,13 +432,29 @@ bool ensure_pinned(void** buf, size_t* cap, size_t need) {
     return true;
 }
 
+uint64_t content_fingerprint(const uint8_t* p, size_t bytes) {
+    uint64_t h = 1469598103934665603ull;
+    auto mix = [&](const uint8_t* q, size_t n) {
+        for (size_t i = 0; i < n; ++i) {
+            h ^= q[i];
+            h *= 1099511628211ull;
+        }
+    };
+    const size_t head = bytes < 64 ? bytes : 64;
+    mix(p, head);
+    if (bytes > 64) mix(p + bytes - 64, 64);
+    return h ^ (uint64_t) bytes;
+}
+
 bool upload(const void* host, size_t bytes, uint32_t type, bool expert, void** dev_out) {
     GpuState& st = state();
+    const uint64_t fp = content_fingerprint((const uint8_t*)host, bytes);
     auto it = st.uploads.find(host);
     if (it != st.uploads.end()) {
         // Host buffers can be freed and reallocated at the same address
-        // (tests/benchmarks); a (type, bytes) mismatch means stale data.
-        if (it->second.bytes == bytes && it->second.type == type) {
+        // (tests/benchmarks); a (type, bytes, fingerprint) mismatch means
+        // stale data from a previous occupant of this address.
+        if (it->second.bytes == bytes && it->second.type == type && it->second.fp == fp) {
             it->second.last = ++st.tick;
             if (it->second.expert) ++st.expert_hits;
             *dev_out = it->second.dev;
@@ -467,6 +493,7 @@ bool upload(const void* host, size_t bytes, uint32_t type, bool expert, void** d
     e.dev = dev;
     e.bytes = bytes;
     e.type = type;
+    e.fp = fp;
     e.last = ++st.tick;
     e.expert = expert;
     st.uploads[host] = e;
@@ -515,12 +542,13 @@ void maybe_register_prof() {
     if (prof_wanted() && !done) { done = true; std::atexit(print_profile); }
 }
 
-bool sm89_gpu_matvec(uint32_t type, const uint8_t* w, int64_t rows, int64_t cols,
-                     const float* x, float* y) {
+static bool matvec_gpu_impl(uint32_t type, const uint8_t* w, int64_t rows, int64_t cols,
+                            const float* x, float* y, int64_t nbatch) {
     GpuState& st = state();
     if (!st.ok) return false;
     const int rb = row_bytes_for(type, cols);
     if (rb <= 0) return false;
+    if (nbatch > 1 && type != 8 && type != 14) return false;  // batch kernels: dense only
     using clk = std::chrono::steady_clock;
     const bool prof = prof_wanted();
     maybe_register_prof();
@@ -530,30 +558,31 @@ bool sm89_gpu_matvec(uint32_t type, const uint8_t* w, int64_t rows, int64_t cols
     void* dev_w = nullptr;
     if (!upload(w, (size_t)rows * rb, type, expert, &dev_w)) return false;
     auto t1 = clk::now();
-    if (!ensure_buffer(&st.xbuf, &st.xcap, (size_t)cols * sizeof(float))) return false;
-    if (!ensure_buffer(&st.ybuf, &st.ycap, (size_t)rows * sizeof(float))) return false;
-    const bool use_pin = ensure_pinned(&st.pxbuf, &st.pxcap, (size_t)cols * sizeof(float)) &&
-                         ensure_pinned(&st.pybuf, &st.pycap, (size_t)rows * sizeof(float));
-    if (use_pin) std::memcpy(st.pxbuf, x, (size_t)cols * sizeof(float));
+    if (!ensure_buffer(&st.xbuf, &st.xcap, (size_t)(cols * nbatch) * sizeof(float))) return false;
+    if (!ensure_buffer(&st.ybuf, &st.ycap, (size_t)(rows * nbatch) * sizeof(float))) return false;
+    const bool use_pin =
+        ensure_pinned(&st.pxbuf, &st.pxcap, (size_t)(cols * nbatch) * sizeof(float)) &&
+        ensure_pinned(&st.pybuf, &st.pycap, (size_t)(rows * nbatch) * sizeof(float));
+    if (use_pin) std::memcpy(st.pxbuf, x, (size_t)(cols * nbatch) * sizeof(float));
     GPU_CHECK(cudaMemcpyAsync(st.xbuf, use_pin ? st.pxbuf : (const void*)x,
-                              (size_t)cols * sizeof(float), cudaMemcpyHostToDevice, 0));
+                              (size_t)(cols * nbatch) * sizeof(float), cudaMemcpyHostToDevice, 0));
     auto t2 = clk::now();
     const int warps_per_block = 8;
-    const int grid = (int)((rows + warps_per_block - 1) / warps_per_block);
+    const int grid = (int)((rows * nbatch + warps_per_block - 1) / warps_per_block);
     if (type == 8) {
         if (rows < 2048) {
-            matvec_q8_0_block_kernel<<<(int)rows, 256>>>(
+            matvec_q8_0_block_kernel<<<(int)(rows * nbatch), 256>>>(
                 (const uint8_t*)dev_w, (const float*)st.xbuf, (float*)st.ybuf,
-                (int)rows, (int)cols, rb);
+                (int)rows, (int)cols, rb, (int)nbatch);
         } else {
             matvec_q8_0_kernel<<<grid, warps_per_block * 32>>>(
                 (const uint8_t*)dev_w, (const float*)st.xbuf, (float*)st.ybuf,
-                (int)rows, (int)cols, rb);
+                (int)rows, (int)cols, rb, (int)nbatch);
         }
     } else if (type == 14) {
         matvec_q6_k_kernel<<<grid, warps_per_block * 32>>>(
             (const uint8_t*)dev_w, (const float*)st.xbuf, (float*)st.ybuf,
-            (int)rows, (int)cols, rb);
+            (int)rows, (int)cols, rb, (int)nbatch);
     } else if (type == 23) {
         matvec_iq4_xs_kernel<<<grid, warps_per_block * 32>>>(
             (const uint8_t*)dev_w, (const float*)st.xbuf, (float*)st.ybuf,
@@ -571,14 +600,14 @@ bool sm89_gpu_matvec(uint32_t type, const uint8_t* w, int64_t rows, int64_t cols
     }
     auto t3 = clk::now();
     GPU_CHECK(cudaMemcpyAsync(use_pin ? st.pybuf : (void*)y, st.ybuf,
-                              (size_t)rows * sizeof(float), cudaMemcpyDeviceToHost, 0));
+                              (size_t)(rows * nbatch) * sizeof(float), cudaMemcpyDeviceToHost, 0));
     auto t4 = clk::now();
     GPU_CHECK(cudaStreamSynchronize(0));
-    if (use_pin) std::memcpy(y, st.pybuf, (size_t)rows * sizeof(float));
+    if (use_pin) std::memcpy(y, st.pybuf, (size_t)(rows * nbatch) * sizeof(float));
     auto t5 = clk::now();
     if (prof) {
         P.calls++;
-        P.bytes += (uint64_t)rows * rb;
+        P.bytes += (uint64_t)rows * rb * (uint64_t)nbatch;
         P.upload_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
         P.h2d_ms += std::chrono::duration<double, std::milli>(t2 - t1).count();
         P.kern_ms += std::chrono::duration<double, std::milli>(t3 - t2).count();
@@ -589,10 +618,23 @@ bool sm89_gpu_matvec(uint32_t type, const uint8_t* w, int64_t rows, int64_t cols
     return true;
 }
 
+bool sm89_gpu_matvec(uint32_t type, const uint8_t* w, int64_t rows, int64_t cols,
+                     const float* x, float* y) {
+    return matvec_gpu_impl(type, w, rows, cols, x, y, 1);
+}
+
+bool sm89_gpu_matvec_batch(uint32_t type, const uint8_t* w, int64_t rows, int64_t cols,
+                           const float* x_batch, int64_t n_batch, float* y_batch) {
+    if (n_batch <= 0) return false;
+    if (n_batch == 1) return matvec_gpu_impl(type, w, rows, cols, x_batch, y_batch, 1);
+    return matvec_gpu_impl(type, w, rows, cols, x_batch, y_batch, n_batch);
+}
+
 bool peek_resident(const void* host, size_t bytes, uint32_t type) {
     GpuState& st = state();
     auto it = st.uploads.find(host);
-    return it != st.uploads.end() && it->second.bytes == bytes && it->second.type == type;
+    return it != st.uploads.end() && it->second.bytes == bytes && it->second.type == type &&
+           it->second.fp == content_fingerprint((const uint8_t*)host, bytes);
 }
 
 bool sm89_gpu_promote_expert(uint32_t type, const uint8_t* slice, uint64_t bytes) {

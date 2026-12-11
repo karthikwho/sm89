@@ -24,6 +24,10 @@
 bool sm89_gpu_matvec(uint32_t, const uint8_t*, int64_t, int64_t, const float*, float*) {
     return false;
 }
+bool sm89_gpu_matvec_batch(uint32_t, const uint8_t*, int64_t, int64_t, const float*, int64_t,
+                           float*) {
+    return false;
+}
 bool sm89_gpu_experts_matvec(uint32_t, const uint8_t*, uint64_t, const int32_t*, int64_t,
                              int64_t, int64_t, const float*, int64_t, float*, bool) {
     return false;
@@ -1247,6 +1251,17 @@ void matvec_batch(const uint8_t* w, uint32_t type, int64_t rows, int64_t cols,
     if (per_block == 0 || (uint64_t)cols % per_block != 0)
         throw std::runtime_error("kernels::matvec_batch: cols is not a multiple of the block size");
     const size_t row_bytes = (size_t)bytes_per_block * (size_t)((uint64_t)cols / per_block);
+
+    // GPU dense batch path (Q8_0/Q6_K resident in VRAM).
+    {
+        static const bool gpu_on = [] {
+            const char* e = std::getenv("SM89_GPU");
+            return !(e && e[0] == '0');
+        }();
+        if (gpu_on && (type == 8 || type == 14) && rows * cols >= (int64_t(1) << 20)) {
+            if (sm89_gpu_matvec_batch(type, w, rows, cols, x_batch, n_batch, y_batch)) return;
+        }
+    }
 
     std::vector<PreparedInput> preps((size_t)n_batch);
     for (int64_t b = 0; b < n_batch; ++b)
