@@ -267,6 +267,9 @@ int main() {
     check_grouped(12, 64, 2048, 144 * 8, "Q4_K grouped experts");
     check_grouped(13, 2048, 512, 176 * 2, "Q5_K grouped experts");
     check_grouped(23, 512, 2048, 136 * 8, "IQ4_XS grouped experts");
+    setenv("SM89_LMHEAD_DP4A", "1", 1);
+    check_batch(14, 8192, 2048, 210 * 8, 1, "Q6_K tall dp4a matvec");
+    setenv("SM89_LMHEAD_DP4A", "0", 1);
     check_delta();
     std::printf("%d checks, %d failures\n", checks, failures);
     return failures == 0 ? 0 : 1;

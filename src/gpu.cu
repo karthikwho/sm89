@@ -288,6 +288,69 @@ __global__ void matvec_q6_k_fast_kernel(const uint8_t* __restrict__ W,
     if (lane == 0) y[row] = acc;
 }
 
+// DP4A Q6_K matvec (lm_head): activations pre-quantized to Q8_K by
+// quantize_q8k_kernel (qbuf/abuf/bsumbuf); weights unpacked to epi8 packs
+// of 4, __dp4a dots, per-sub-block (16 elems) int8 scales. Different
+// rounding than the float kernels (env-gated SM89_LMHEAD_DP4A); nbatch=1.
+__global__ void matvec_q6k_dp4a_kernel(const uint8_t* __restrict__ W,
+                                       const int8_t* __restrict__ qact,
+                                       const float* __restrict__ ascales,
+                                       const int16_t* __restrict__ bsums,
+                                       float* __restrict__ y,
+                                       int rows, int cols, int row_bytes) {
+    const int lane = threadIdx.x & 31;
+    const int warp = (blockIdx.x * (blockDim.x >> 5)) + (threadIdx.x >> 5);
+    const int row = warp;
+    if (row >= rows) return;
+    const uint8_t* wrow = W + (size_t) row * row_bytes;
+    const int nb = cols >> 8;
+    float acc = 0.0f;
+    for (int b = 0; b < nb; ++b) {
+        const uint8_t* blk = wrow + (size_t) b * 210;
+        const float d = f16_to_f32_dev(*reinterpret_cast<const uint16_t*>(blk + 208));
+        const uint8_t* ql = blk;
+        const uint8_t* qh = blk + 128;
+        const int8_t* sc = (const int8_t*) (blk + 192);
+        const int8_t* qa = qact + b * 256;
+        const float Ad = ascales[b];
+        const int16_t* bs = bsums + (size_t) b * 16;
+        // Lane owns 8 consecutive elems (packed loads, as in the fast
+        // float kernel): two DP4A packs, one sub-block scale.
+        const int chunk32 = lane >> 2;
+        const int a = chunk32 >> 2;
+        const int hi = chunk32 & 1;
+        const int s = (chunk32 >> 1) & 1;
+        const int within8 = (lane & 3) * 8;
+        uint64_t ql64, qh64;
+        __builtin_memcpy(&ql64, ql + a * 64 + hi * 32 + within8, 8);
+        __builtin_memcpy(&qh64, qh + a * 32 + within8, 8);
+        const int sh = 2 * (chunk32 & 3);
+        uint32_t wpack_lo = 0, wpack_hi = 0;
+        #pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            uint32_t byte = (uint32_t) (ql64 >> (8 * e)) & 0xFFu;
+            const int qlc = s ? (int) (byte >> 4) : (int) (byte & 0xF);
+            const int qhc = (int) (((qh64 >> (8 * e)) & 0xFFu) >> sh) & 0x3;
+            const uint32_t qv = (uint32_t) (qlc | (qhc << 4));
+            if (e < 4) wpack_lo |= qv << (8 * e);
+            else wpack_hi |= qv << (8 * (e - 4));
+        }
+        uint32_t ap_lo, ap_hi;
+        __builtin_memcpy(&ap_lo, qa + lane * 8, 4);
+        __builtin_memcpy(&ap_hi, qa + lane * 8 + 4, 4);
+        const int32_t seg_dot = __dp4a((int) wpack_lo, (int) ap_lo, 0) +
+                                __dp4a((int) wpack_hi, (int) ap_hi, 0);
+        const float acc_sc = (float) ((int32_t) sc[lane >> 1] * seg_dot);
+        int32_t sum_bsum = 0;
+        #pragma unroll
+        for (int sub = 0; sub < 16; ++sub) sum_bsum += (int32_t) sc[sub] * (int32_t) bs[sub];
+        const float total_sc = warp_reduce_sum(acc_sc);
+        if (lane == 0)
+            acc += Ad * d * (total_sc - 32.0f * (float) sum_bsum);
+    }
+    if (lane == 0) y[row] = acc;
+}
+
 // y[row] = dot(W_row, x), IQ4_XS packed weights, float activations.
 __global__ void matvec_iq4_xs_kernel(const uint8_t* __restrict__ W,
                                      const float* __restrict__ x,
@@ -933,6 +996,32 @@ static bool matvec_gpu_impl(uint32_t type, const uint8_t* w, int64_t rows, int64
                 (int)rows, (int)cols, rb, (int)nbatch);
         }
     } else if (type == 14) {
+        // Env read per call (not cached): lm_head calls are ~ms-scale,
+        // and tests toggle it at runtime.
+        const bool lmhead_dp4a = [] {
+            const char* e = std::getenv("SM89_LMHEAD_DP4A");
+            return e && e[0] == '1';
+        }();
+        bool dp4a_launched = false;
+        if (lmhead_dp4a && nbatch == 1 && rows >= 4096 && cols % 256 == 0) {
+            const int64_t nblocks = cols / 256;
+            if (ensure_buffer(&st.qbuf, &st.qcap, (size_t) cols) &&
+                ensure_buffer(&st.abuf, &st.acap, (size_t) nblocks * sizeof(float)) &&
+                ensure_buffer(&st.bsumbuf, &st.bsumcap,
+                              (size_t) (nblocks * 16) * sizeof(int16_t))) {
+                quantize_q8k_kernel<<<(unsigned) nblocks, 256>>>(
+                    (const float*) st.xbuf, (int8_t*) st.qbuf, (float*) st.abuf,
+                    (int16_t*) st.bsumbuf, (int) cols, (int) nblocks);
+                matvec_q6k_dp4a_kernel<<<grid, warps_per_block * 32>>>(
+                    (const uint8_t*) dev_w, (const int8_t*) st.qbuf,
+                    (const float*) st.abuf, (const int16_t*) st.bsumbuf,
+                    (float*) st.ybuf, (int) rows, (int) cols, rb);
+                dp4a_launched = cudaGetLastError() == cudaSuccess;
+            }
+        }
+        if (dp4a_launched) {
+            // fall through to copies below
+        } else {
         static const bool lmhead_fast = [] {
             const char* e = std::getenv("SM89_LMHEAD_FAST");
             return e && e[0] == '1';
@@ -946,6 +1035,7 @@ static bool matvec_gpu_impl(uint32_t type, const uint8_t* w, int64_t rows, int64
                 (const uint8_t*)dev_w, (const float*)st.xbuf, (float*)st.ybuf,
                 (int)rows, (int)cols, rb, (int)nbatch);
         }
+        }  // else (!dp4a_launched)
     } else if (type == 23) {
         matvec_iq4_xs_kernel<<<grid, warps_per_block * 32>>>(
             (const uint8_t*)dev_w, (const float*)st.xbuf, (float*)st.ybuf,
