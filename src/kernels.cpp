@@ -1403,12 +1403,13 @@ bool experts_matvec_flat(uint32_t type, const uint8_t* base, uint64_t expert_str
                                          x_group_stride_elems, y, gpu_upload))
             return true;
         // Split execution: resident entries on GPU (async), cold on CPU.
-        // Default only for large entry counts (batch mode): per-call
-        // launch+finish overhead (~60us) measured to exceed savings for
-        // single-token kk=8 calls. SM89_SPLIT_MIN overrides (experiments).
+        // Default gate 8 (single-token calls included): interleaved A/B
+        // (PIN1200+GPU_SSM, 3 pairs) showed experts bucket consistently
+        // lower at gate 8 in post-warmup pairs (-0.6..-1.8ms/token).
+        // SM89_SPLIT_MIN overrides.
         static const int64_t split_min = [] {
             const char* e = std::getenv("SM89_SPLIT_MIN");
-            return e ? (int64_t) std::atoll(e) : (int64_t) 32;
+            return e ? (int64_t) std::atoll(e) : (int64_t) 8;
         }();
         if (n_exp >= split_min) {
             uint64_t per_block = 0;
