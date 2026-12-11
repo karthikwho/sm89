@@ -1590,12 +1590,15 @@ void gated_delta_step(DeltaState& st, const float* q, const float* k, const floa
             for (int64_t i = 0; i < state_dim * head_dim; ++i) S[i] *= g;
 
             // 2) kv_mem[j] = sum_d S[d][j] * k[d];  delta = beta * (v - kv_mem).
-            for (int64_t j = 0; j < head_dim; ++j) {
-                float kv = 0.0f;
-                for (int64_t d = 0; d < state_dim; ++d)
-                    kv += S[(size_t) d * (size_t) head_dim + (size_t) j] * kh[d];
-                delta[(size_t) j] = b * (vh[j] - kv);
+            // Row-wise accumulation (d ascending per j, same order as the
+            // column-wise form) so the inner loop vectorizes over j.
+            std::fill(delta.begin(), delta.end(), 0.0f);
+            for (int64_t d = 0; d < state_dim; ++d) {
+                const float kd = kh[d];
+                const float* row = S + (size_t) d * (size_t) head_dim;
+                for (int64_t j = 0; j < head_dim; ++j) delta[(size_t) j] += row[j] * kd;
             }
+            for (int64_t j = 0; j < head_dim; ++j) delta[(size_t) j] = b * (vh[j] - delta[(size_t) j]);
 
             // 3) Rank-1 update: S[d][j] += k[d] * delta[j].
             for (int64_t d = 0; d < state_dim; ++d) {
@@ -1604,12 +1607,13 @@ void gated_delta_step(DeltaState& st, const float* q, const float* k, const floa
                 for (int64_t j = 0; j < head_dim; ++j) row[j] += kd * delta[(size_t) j];
             }
 
-            // 4) out[j] = sum_d S_new[d][j] * q[d].
-            for (int64_t j = 0; j < head_dim; ++j) {
-                float acc = 0.0f;
-                for (int64_t d = 0; d < state_dim; ++d)
-                    acc += S[(size_t) d * (size_t) head_dim + (size_t) j] * qh[d];
-                oh[j] = acc;
+            // 4) out[j] = sum_d S_new[d][j] * q[d]. (Row-wise, d ascending:
+            // same per-j summation order as the column-wise form.)
+            std::fill(oh, oh + head_dim, 0.0f);
+            for (int64_t d = 0; d < state_dim; ++d) {
+                const float qd = qh[d];
+                const float* row = S + (size_t) d * (size_t) head_dim;
+                for (int64_t j = 0; j < head_dim; ++j) oh[j] += row[j] * qd;
             }
         }
     };

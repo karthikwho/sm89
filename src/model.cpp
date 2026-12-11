@@ -1001,7 +1001,11 @@ uint32_t step_token(ModelImpl& st, const ModelConfig& cfg, uint32_t token) {
         return e && e[0] == '1';
     }();
     using tclk = std::chrono::steady_clock;
-    struct TimingAcc { double mixer = 0, router = 0, experts = 0, rest = 0; int64_t tokens = 0; };
+    struct TimingAcc {
+        double mixer = 0, router = 0, experts = 0, rest = 0;
+        double hcpre = 0, hc = 0, ssm = 0, attn = 0;
+        int64_t tokens = 0;
+    };
     static thread_local TimingAcc TA;
     tclk::time_point t_mark = timing_on ? tclk::now() : tclk::time_point{};
     auto t_add = [&](double& acc) {
@@ -1095,11 +1099,13 @@ uint32_t step_token(ModelImpl& st, const ModelConfig& cfg, uint32_t token) {
         }
 
         // ---- mixer half ----
+        t_add(TA.hcpre);
         hc_read(st, st.R.data(), w.hc_attn_norm, w.hc_attn_down_inject, w.hc_attn_up, N, HCD, LR, true,
                 st.mixed.data(), st.inject.data());
         if (dbg_enabled() && pos < 2)
             std::fprintf(stderr, "pos%lld L%lld attn_mix |mixed|=%.3f inj0=%.3f R=%.3f\n", (long long) pos,
                          (long long) l, vec_norm(st.mixed.data(), N), st.inject[0], vec_norm(st.R.data(), HCD));
+        t_add(TA.hc);
         if (cfg.recurrent_layers[(size_t) l]) {
             // SSM: fused qkv+gate + beta/alpha projections of `mixed`
             // (one GPU round-trip when both clear the offload threshold).
@@ -1147,7 +1153,9 @@ uint32_t step_token(ModelImpl& st, const ModelConfig& cfg, uint32_t token) {
                 }
             }
             mv(w.ssm_out, st.y4096.data(), st.block_out.data());
+            t_add(TA.ssm);
         } else {
+            t_add(TA.hc);
             // full attention with indexer selection
             AttnRuntime& ar = st.attn[(size_t) l];
             const int64_t block = cfg.compress_ratios[(size_t) l] > 0 ? cfg.compress_ratios[(size_t) l] : 4;
@@ -1332,6 +1340,7 @@ uint32_t step_token(ModelImpl& st, const ModelConfig& cfg, uint32_t token) {
         if (dbg_enabled() && pos < 2)
             std::fprintf(stderr, "pos%lld L%lld mixer_out |bo|=%.3f\n", (long long) pos, (long long) l,
                          vec_norm(st.block_out.data(), N));
+        t_add(TA.attn);
         hc_combine(st.R.data(), st.block_out.data(), st.inject.data(), N, HC);
         if (dbg_enabled() && pos < 2)
             std::fprintf(stderr, "pos%lld L%lld after_attn_comb |R|=%.3f\n", (long long) pos, (long long) l,
@@ -1523,8 +1532,10 @@ uint32_t step_token(ModelImpl& st, const ModelConfig& cfg, uint32_t token) {
         ++TA.tokens;
         if (TA.tokens % 64 == 0) {
             std::fprintf(stderr,
-                         "sm89-timing tokens=%lld mixer=%.1fms router=%.1fms experts=%.1fms rest=%.1fms\n",
-                         (long long) TA.tokens, TA.mixer, TA.router, TA.experts, TA.rest);
+                         "sm89-timing tokens=%lld mixer=%.1fms router=%.1fms experts=%.1fms rest=%.1fms "
+                         "hcpre=%.1fms hc=%.1fms ssm=%.1fms attn=%.1fms\n",
+                         (long long) TA.tokens, TA.mixer, TA.router, TA.experts, TA.rest,
+                         TA.hcpre, TA.hc, TA.ssm, TA.attn);
             TA = TimingAcc{};
         }
     }
