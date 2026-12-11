@@ -4,6 +4,8 @@
 // and are hardcoded below.
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <unistd.h>
 #include <string>
 #include <vector>
 
@@ -51,15 +53,22 @@ static void check_encode(const sm89::Tokenizer& tok, const std::string& text,
 }
 
 int main() {
-    const char* path =
-        "/home/atomic/models/Qwen4-35B-A3B/UD-Q4_K_S/"
-        "Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf";
+    const char* env_path = std::getenv("SM89_TEST_GGUF");
+    const std::string path =
+        env_path != nullptr
+            ? env_path
+            : "/home/atomic/models/Qwen4-35B-A3B/UD-Q4_K_S/"
+              "Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf";
+    if (::access(path.c_str(), F_OK) != 0) {
+        std::printf("SKIP: model file not found (%s); set SM89_TEST_GGUF to run\n", path.c_str());
+        return 0;
+    }
 
     sm89::GgufFile gguf;
     try {
         gguf.open(path);
     } catch (const std::exception& e) {
-        std::printf("FAIL: open %s: %s\n", path, e.what());
+        std::printf("FAIL: open %s: %s\n", path.c_str(), e.what());
         return 1;
     }
 
