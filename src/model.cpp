@@ -1138,6 +1138,51 @@ uint32_t step_token(ModelImpl& st, const ModelConfig& cfg, uint32_t token) {
             { auto tr = cell_triple(st, pos); rope_heads3(st.kcur.data(), NKV, HD, tr.data(), rope, st.packed_k); }
             ar.kcache.insert(ar.kcache.end(), st.kcur.begin(), st.kcur.end());
             ar.vcache.insert(ar.vcache.end(), st.vcur.begin(), st.vcur.end());
+            // GPU KV upload for long-context decode attention (opt-in).
+            {
+                static const bool gpu_attn_decode = [] {
+                    const char* e = std::getenv("SM89_GPU_ATTN_DECODE");
+                    return e && e[0] == '1';
+                }();
+                if (gpu_attn_decode && pos > 4096) {
+                    auto quantize_into = [&](const float* src, int64_t ncells, uint8_t* dst) {
+                        const int64_t nblk = NKV * (HD / 32);
+                        for (int64_t idx = 0; idx < ncells * nblk; ++idx) {
+                            const float* row = src + (size_t) idx * 32;
+                            float amax = 0.0f;
+                            for (int i = 0; i < 32; ++i) amax = std::max(amax, std::fabs(row[i]));
+                            uint8_t* blk = dst + (size_t) idx * 34;
+                            const float scale = amax / 127.0f;
+                            const uint16_t sbits = f32_to_f16(scale);
+                            std::memcpy(blk, &sbits, 2);
+                            if (scale > 0.0f) {
+                                const float inv = 1.0f / scale;
+                                for (int i = 0; i < 32; ++i) {
+                                    int v = (int) std::lrint(row[i] * inv);
+                                    blk[2 + i] = (uint8_t) (int8_t) std::max(-127, std::min(127, v));
+                                }
+                            } else {
+                                std::memset(blk + 2, 0, 32);
+                            }
+                        }
+                    };
+                    thread_local std::vector<uint8_t> kq, vq;
+                    if (pos == 4097) {
+                        const int64_t ncells = pos + 1;
+                        kq.assign((size_t) ncells * NKV * (HD / 32) * 34, 0);
+                        vq.assign((size_t) ncells * NKV * (HD / 32) * 34, 0);
+                        quantize_into(ar.kcache.data(), ncells, kq.data());
+                        quantize_into(ar.vcache.data(), ncells, vq.data());
+                        sm89_gpu_kv_upload((int) l, 0, kq.data(), vq.data(), ncells, NKV, HD);
+                    } else {
+                        kq.assign((size_t) NKV * (HD / 32) * 34, 0);
+                        vq.assign((size_t) NKV * (HD / 32) * 34, 0);
+                        quantize_into(st.kcur.data(), 1, kq.data());
+                        quantize_into(st.vcur.data(), 1, vq.data());
+                        sm89_gpu_kv_upload((int) l, pos, kq.data(), vq.data(), 1, NKV, HD);
+                    }
+                }
+            }
             // Q (first half of each head block) + gate (second half)
             mv(w.attn_q, st.mixed.data(), st.qfull.data());
             for (int64_t h = 0; h < NH; ++h)
@@ -1186,8 +1231,28 @@ uint32_t step_token(ModelImpl& st, const ModelConfig& cfg, uint32_t token) {
             }
             // attention (GQA: kv head = q / (NH/NKV)), then the sigmoid gate from q's second half
             const float scale = 1.0f / std::sqrt((float) HD);
-            st.att_scores.assign(st.sel_ids.size(), 0.0f);
             float* attn_out = st.y4096.data();  // NH*HD scratch (4096 = 16*256)
+            bool gpu_done = false;
+            {
+                static const bool gpu_attn_decode = [] {
+                    const char* e = std::getenv("SM89_GPU_ATTN_DECODE");
+                    return e && e[0] == '1';
+                }();
+                if (gpu_attn_decode && pos > 4096) {
+                    int32_t cnt = (int32_t) st.sel_ids.size();
+                    gpu_done = sm89_gpu_attention((int) l, st.attn_gated.data(), 1, NH, NKV, HD,
+                                                  st.sel_ids.data(), &cnt, cnt, attn_out);
+                    if (gpu_done) {
+                        for (int64_t h = 0; h < NH; ++h) {
+                            float* oh = attn_out + h * HD;
+                            const float* gate_h = st.qfull.data() + h * 2 * HD + HD;
+                            for (int64_t i = 0; i < HD; ++i) oh[i] *= sigmoidf(gate_h[i]);
+                        }
+                    }
+                }
+            }
+            if (!gpu_done) {
+            st.att_scores.assign(st.sel_ids.size(), 0.0f);
             for (int64_t h = 0; h < NH; ++h) {
                 const int64_t kvh = h / (NH / NKV);
                 const float* qh = st.attn_gated.data() + h * HD;
@@ -1209,6 +1274,7 @@ uint32_t step_token(ModelImpl& st, const ModelConfig& cfg, uint32_t token) {
                 const float* gate_h = st.qfull.data() + h * 2 * HD + HD;
                 for (int64_t i = 0; i < HD; ++i) oh[i] *= sigmoidf(gate_h[i]);
             }
+            }  // if (!gpu_done)
             // attn_out lives in y4096[0..NH*HD]; copy to the gated buffer for the output proj
             std::memcpy(st.attn_gated.data(), attn_out, (size_t) NH * HD * sizeof(float));
             mv(w.attn_output, st.attn_gated.data(), st.block_out.data());
