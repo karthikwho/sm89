@@ -1230,6 +1230,83 @@ bool sm89_gpu_hc_read(const float* xn_host, uint32_t down_type,
     return true;
 }
 
+// ---- Fused MoE router (matvec + softmax + top-k) ----
+__global__ void router_topk_kernel(const float* __restrict__ logits,
+                                   int32_t* __restrict__ ids_out,
+                                   float* __restrict__ wts_out, int n, int kk) {
+    __shared__ float lg[256];
+    __shared__ float probs[256];
+    __shared__ char taken[256];
+    const int tid = threadIdx.x;
+    if (tid < n) {
+        lg[tid] = logits[tid];
+        taken[tid] = 0;
+    }
+    __syncthreads();
+    if (tid != 0) return;
+    float mx = lg[0];
+    for (int i = 1; i < n; ++i) mx = fmaxf(mx, lg[i]);
+    float sum = 0.0f;
+    for (int i = 0; i < n; ++i) {
+        const float p = expf(lg[i] - mx);
+        probs[i] = p;
+        sum += p;
+    }
+    const float inv_sum = 1.0f / sum;
+    for (int i = 0; i < n; ++i) probs[i] *= inv_sum;
+    for (int k = 0; k < kk; ++k) {
+        float bv = -INFINITY;
+        int bi = n;
+        for (int i = 0; i < n; ++i) {
+            if (taken[i]) continue;
+            if (probs[i] > bv) {
+                bv = probs[i];
+                bi = i;
+            }
+        }
+        ids_out[k] = bi;
+        wts_out[k] = bv;
+        taken[bi] = 1;
+    }
+}
+
+bool sm89_gpu_router(uint32_t type, const uint8_t* w, int64_t rows, int64_t cols,
+                     const float* x, int64_t kk, int32_t* ids_out, float* wts_out) {
+    GpuState& st = state();
+    if (!st.ok || w == nullptr || x == nullptr || ids_out == nullptr ||
+        wts_out == nullptr || rows <= 0 || rows > 256 || cols <= 0 || kk <= 0 ||
+        kk > 64 || kk > rows)
+        return false;
+    if (type != 8 && type != 14) return false;
+    const int rb = row_bytes_for(type, cols);
+    if (rb <= 0) return false;
+    void* dev_w = nullptr;
+    if (!upload(w, (size_t) rows * rb, type, false, &dev_w)) return false;
+    if (!ensure_buffer(&st.xbuf, &st.xcap, (size_t) cols * sizeof(float)) ||
+        !ensure_buffer(&st.ybuf, &st.ycap, (size_t) rows * sizeof(float)) ||
+        !ensure_buffer(&st.auxbuf, &st.auxcap, (size_t) 2 * kk * sizeof(float)) ||
+        !ensure_pinned(&st.pxbuf, &st.pxcap, (size_t) cols * sizeof(float)) ||
+        !ensure_pinned(&st.pybuf, &st.pycap, (size_t) 2 * kk * sizeof(float)))
+        return false;
+    std::memcpy(st.pxbuf, x, (size_t) cols * sizeof(float));
+    GPU_CHECK(cudaMemcpyAsync(st.xbuf, st.pxbuf, (size_t) cols * sizeof(float),
+                              cudaMemcpyHostToDevice, 0));
+    if (!hc_launch_matvec(st, type, dev_w, (const float*) st.xbuf, (float*) st.ybuf,
+                          rows, cols))
+        return false;
+    int32_t* dev_ids = (int32_t*) st.auxbuf;
+    float* dev_wts = (float*) st.auxbuf + kk;
+    router_topk_kernel<<<1, 256>>>((const float*) st.ybuf, dev_ids, dev_wts,
+                                   (int) rows, (int) kk);
+    if (cudaGetLastError() != cudaSuccess) return false;
+    GPU_CHECK(cudaMemcpyAsync(st.pybuf, st.auxbuf, (size_t) 2 * kk * sizeof(float),
+                              cudaMemcpyDeviceToHost, 0));
+    GPU_CHECK(cudaStreamSynchronize(0));
+    std::memcpy(ids_out, st.pybuf, (size_t) kk * sizeof(int32_t));
+    std::memcpy(wts_out, (const float*) st.pybuf + kk, (size_t) kk * sizeof(float));
+    return true;
+}
+
 // ---- GPU KV cache + attention (step_batch) ----
 __device__ inline float kv_dequant(const uint8_t* block, int i) {
     const uint8_t* blk = block + (i >> 5) * 34;

@@ -44,6 +44,13 @@ bool sm89_gpu_experts_matvec(uint32_t type, const uint8_t* base,
                              const float* x, int64_t x_stride_elems, float* y,
                              bool upload_misses);
 
+// Fused MoE router: dense gate projection + softmax + stable top-k in one
+// GPU round-trip (was matvec sync + CPU softmax/top-k). Softmax/top-k use
+// float expf (CPU reference uses double); selections can differ on exact
+// ties. rows (expert_count) must be <= 256. Returns false to fall back.
+bool sm89_gpu_router(uint32_t type, const uint8_t* w, int64_t rows, int64_t cols,
+                     const float* x, int64_t kk, int32_t* ids_out, float* wts_out);
+
 // GPU-resident KV cache (Q8_0 blocks: {f16 scale, int8[32]} per 32-elem
 // chunk) for step_batch attention. kv_upload appends n_rows cells starting
 // at cell0 for one attention layer; buffers grow to a cell cap (env

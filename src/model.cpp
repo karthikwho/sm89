@@ -259,6 +259,22 @@ static int64_t gpu_attn_decode_minpos() {
     return v;
 }
 
+static bool gpu_router_wanted() {
+    static const bool yes = [] {
+        const char* e = std::getenv("SM89_GPU_ROUTER");
+        return e && e[0] == '1';
+    }();
+    return yes;
+}
+
+static bool float_acts_on() {
+    static const bool yes = [] {
+        const char* e = std::getenv("SM89_FLOAT_ACTS");
+        return e && e[0] == '1';
+    }();
+    return yes;
+}
+
 static bool gpu_hc_wanted() {
     // Default ON (token-identical vs CPU hc_read on spec148/512 benches);
     // SM89_GPU_HC=0 disables.
@@ -1477,6 +1493,24 @@ uint32_t step_token(ModelImpl& st, const ModelConfig& cfg, uint32_t token) {
         {
             float* out = st.block_out.data();
             std::memset(out, 0, (size_t) N * sizeof(float));
+            const int64_t kk = cfg.expert_used;
+            int ids[64];
+            float wts[64];
+            bool router_gpu = false;
+            if (gpu_router_wanted() && !float_acts_on()) {
+                int32_t gids[64];
+                float gw[64];
+                router_gpu = sm89_gpu_router(w.ffn_gate_inp.type, w.ffn_gate_inp.data,
+                                             w.ffn_gate_inp.rows(), N, st.mixed.data(), kk,
+                                             gids, gw);
+                if (router_gpu) {
+                    for (int64_t i = 0; i < kk; ++i) {
+                        ids[i] = gids[i];
+                        wts[i] = gw[i];
+                    }
+                }
+            }
+            if (!router_gpu) {
             mv(w.ffn_gate_inp, st.mixed.data(), st.logits256.data());
             // softmax over all experts (double sum), stable top-k by index, renormalize with clamp
             float mx = st.logits256[0];
@@ -1488,9 +1522,6 @@ uint32_t step_token(ModelImpl& st, const ModelConfig& cfg, uint32_t token) {
                 sum += p;
             }
             for (int64_t e = 0; e < cfg.expert_count; ++e) st.probs256[(size_t) e] = (float) ((double) st.probs256[(size_t) e] / sum);
-            const int64_t kk = cfg.expert_used;
-            int ids[64];
-            float wts[64];
             std::vector<char> taken((size_t) cfg.expert_count, 0);
             for (int64_t i = 0; i < kk; ++i) {
                 float bv = -INFINITY;
@@ -1504,6 +1535,7 @@ uint32_t step_token(ModelImpl& st, const ModelConfig& cfg, uint32_t token) {
                 wts[i] = bv;
                 taken[(size_t) bi] = 1;
             }
+            }  // if (!router_gpu)
             double wsum = 0.0;
             for (int64_t i = 0; i < kk; ++i) wsum += (double) wts[i];
             if (adapt_pin_wanted() && !st.pin_counts.empty()) {
