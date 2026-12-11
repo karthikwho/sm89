@@ -28,6 +28,11 @@ bool sm89_gpu_experts_matvec(uint32_t, const uint8_t*, uint64_t, const int32_t*,
                              int64_t, int64_t, const float*, int64_t, float*, bool) {
     return false;
 }
+bool sm89_gpu_experts_matvec_flat(uint32_t, const uint8_t*, uint64_t, const int32_t*, int64_t,
+                                  int64_t, int64_t, int64_t, const float*, int64_t, float*,
+                                  bool) {
+    return false;
+}
 bool sm89_gpu_promote_expert(uint32_t, const uint8_t*, uint64_t) { return false; }
 uint64_t sm89_gpu_resident_bytes() { return 0; }
 #endif
@@ -1325,6 +1330,77 @@ bool experts_matvec(uint32_t type, const uint8_t* base, uint64_t expert_stride_b
             if (++touches[slice] >= 2) sm89_gpu_promote_expert(type, slice, slice_bytes);
         }
     }
+    return true;
+}
+
+bool experts_matvec_flat(uint32_t type, const uint8_t* base, uint64_t expert_stride_bytes,
+                         const int32_t* ids, int64_t n_exp, int64_t group_size,
+                         int64_t rows_per, int64_t cols, const float* x,
+                         int64_t x_group_stride_elems, float* y) {
+    static const bool gpu_on = [] {
+        const char* e = std::getenv("SM89_GPU");
+        return !(e && e[0] == '0');
+    }();
+    static const bool gpu_experts = [] {
+        const char* e = std::getenv("SM89_GPU_EXPERTS");
+        return !(e && e[0] == '0');
+    }();
+    static const bool gpu_upload = [] {
+        const char* e = std::getenv("SM89_GPU_EXPERTS_UPLOAD");
+        return e && e[0] == '1';
+    }();
+    if (type != 12 && type != 13 && type != 23) return false;
+    if (n_exp <= 0 || rows_per <= 0 || cols <= 0 || group_size <= 0) return false;
+    if (gpu_on && gpu_experts) {
+        if (sm89_gpu_experts_matvec_flat(type, base, expert_stride_bytes, ids, n_exp,
+                                         group_size, rows_per, cols, x,
+                                         x_group_stride_elems, y, gpu_upload))
+            return true;
+    }
+    uint64_t per_block = 0;
+    const uint64_t bytes_per_block = block_bytes(type, &per_block);
+    if (per_block == 0 || (uint64_t) cols % per_block != 0) return false;
+    const size_t row_bytes = (size_t) bytes_per_block * (size_t) ((uint64_t) cols / per_block);
+    const int64_t n_groups = x_group_stride_elems == 0
+                                 ? 1
+                                 : (n_exp + group_size - 1) / group_size;
+    std::vector<PreparedInput> preps((size_t) n_groups);
+    for (int64_t g = 0; g < n_groups; ++g)
+        prepare_input(type, x + (size_t) g * (size_t) x_group_stride_elems, cols, preps[(size_t) g]);
+    // Group entries by expert: each (expert,row) weight row is read once and
+    // dotted against every entry picking that expert (batch amortization).
+    std::vector<int32_t> order((size_t) n_exp);
+    for (int64_t i = 0; i < n_exp; ++i) order[(size_t) i] = (int32_t) i;
+    std::sort(order.begin(), order.end(),
+              [&](int32_t a, int32_t b2) { return ids[a] < ids[b2]; });
+    struct ExpertGroup {
+        int32_t expert;
+        int64_t begin, end;  // slice of `order`
+    };
+    std::vector<ExpertGroup> groups;
+    for (int64_t i = 0; i < n_exp;) {
+        int64_t j = i + 1;
+        while (j < n_exp && ids[order[(size_t) j]] == ids[order[(size_t) i]]) ++j;
+        groups.push_back({ids[order[(size_t) i]], i, j});
+        i = j;
+    }
+    const int64_t total_work = (int64_t) groups.size() * rows_per;
+    parallel_for(total_work, total_work * cols, [&](int64_t r0, int64_t r1) {
+        for (int64_t r = r0; r < r1; ++r) {
+            const int64_t gi = r / rows_per;
+            const int64_t lr = r - gi * rows_per;
+            const ExpertGroup& gr = groups[(size_t) gi];
+            const uint8_t* row = base + (size_t) gr.expert * (size_t) expert_stride_bytes +
+                                 (size_t) lr * row_bytes;
+            for (int64_t oi = gr.begin; oi < gr.end; ++oi) {
+                const int64_t e = order[(size_t) oi];
+                const int64_t g = x_group_stride_elems == 0 ? 0 : e / group_size;
+                const float* xi = x + (size_t) g * (size_t) x_group_stride_elems;
+                y[(size_t) e * (size_t) rows_per + (size_t) lr] =
+                    dot_row_prepared(type, row, xi, cols, preps[(size_t) g]);
+            }
+        }
+    });
     return true;
 }
 

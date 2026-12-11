@@ -264,14 +264,14 @@ __global__ void matvec_grouped_kernel(const uint8_t* const* __restrict__ ptrs,
                                       const float* __restrict__ x,
                                       float* __restrict__ y,
                                       int rows_per, int cols, int rb,
-                                      int total_rows, int x_stride_elems) {
+                                      int total_rows, int x_stride_elems, int x_group) {
     const int lane = threadIdx.x & 31;
     const int warp = (blockIdx.x * (blockDim.x >> 5)) + (threadIdx.x >> 5);
     if (warp >= total_rows) return;
     const int exp = warp / rows_per;
     const int row = warp - exp * rows_per;
     const uint8_t* Wrow = ptrs[exp] + (size_t)row * rb;
-    const float* xi = x + (x_stride_elems ? (size_t)exp * x_stride_elems : 0);
+    const float* xi = x + (x_stride_elems ? (size_t)(exp / x_group) * x_stride_elems : 0);
     float acc = 0.0f;
     const int nb = cols >> 8;
     if constexpr (KIND == 23) {
@@ -602,11 +602,11 @@ bool sm89_gpu_promote_expert(uint32_t type, const uint8_t* slice, uint64_t bytes
     return upload(slice, (size_t)bytes, type, true, &dev);
 }
 
-bool sm89_gpu_experts_matvec(uint32_t type, const uint8_t* base,
-                             uint64_t expert_stride_bytes, const int32_t* ids,
-                             int64_t n_exp, int64_t rows_per, int64_t cols,
-                             const float* x, int64_t x_stride_elems, float* y,
-                             bool upload_misses) {
+static bool experts_matvec_gpu_impl(uint32_t type, const uint8_t* base,
+                                    uint64_t expert_stride_bytes, const int32_t* ids,
+                                    int64_t n_exp, int64_t rows_per, int64_t cols,
+                                    const float* x, int64_t x_stride_elems, float* y,
+                                    bool upload_misses, int64_t x_group) {
     GpuState& st = state();
     if (!st.ok) return false;
     const int rb = row_bytes_for(type, cols);
@@ -634,7 +634,8 @@ bool sm89_gpu_experts_matvec(uint32_t type, const uint8_t* base,
     if (!ensure_buffer(&st.pbuf, &st.pcap, (size_t)n_exp * sizeof(void*))) return false;
     GPU_CHECK(cudaMemcpy(st.pbuf, host_ptrs, (size_t)n_exp * sizeof(void*),
                          cudaMemcpyHostToDevice));
-    const int64_t x_elems = x_stride_elems ? n_exp * x_stride_elems : cols;
+    const int64_t x_elems =
+        x_stride_elems ? ((n_exp + x_group - 1) / x_group) * x_stride_elems : cols;
     if (!ensure_buffer(&st.xbuf, &st.xcap, (size_t)x_elems * sizeof(float))) return false;
     if (!ensure_buffer(&st.ybuf, &st.ycap, (size_t)(n_exp * rows_per) * sizeof(float)))
         return false;
@@ -649,15 +650,15 @@ bool sm89_gpu_experts_matvec(uint32_t type, const uint8_t* base,
     if (type == 23) {
         matvec_grouped_kernel<23><<<grid, warps_per_block * 32>>>(
             (const uint8_t* const*)st.pbuf, (const float*)st.xbuf, (float*)st.ybuf,
-            (int)rows_per, (int)cols, rb, (int)total_rows, (int)x_stride_elems);
+            (int)rows_per, (int)cols, rb, (int)total_rows, (int)x_stride_elems, (int)x_group);
     } else if (type == 13) {
         matvec_grouped_kernel<13><<<grid, warps_per_block * 32>>>(
             (const uint8_t* const*)st.pbuf, (const float*)st.xbuf, (float*)st.ybuf,
-            (int)rows_per, (int)cols, rb, (int)total_rows, (int)x_stride_elems);
+            (int)rows_per, (int)cols, rb, (int)total_rows, (int)x_stride_elems, (int)x_group);
     } else if (type == 12) {
         matvec_grouped_kernel<12><<<grid, warps_per_block * 32>>>(
             (const uint8_t* const*)st.pbuf, (const float*)st.xbuf, (float*)st.ybuf,
-            (int)rows_per, (int)cols, rb, (int)total_rows, (int)x_stride_elems);
+            (int)rows_per, (int)cols, rb, (int)total_rows, (int)x_stride_elems, (int)x_group);
     } else {
         return false;
     }
@@ -672,6 +673,25 @@ bool sm89_gpu_experts_matvec(uint32_t type, const uint8_t* base,
         P.d2h_ms += std::chrono::duration<double, std::milli>(clk::now() - t0).count();
     }
     return true;
+}
+
+bool sm89_gpu_experts_matvec(uint32_t type, const uint8_t* base,
+                             uint64_t expert_stride_bytes, const int32_t* ids,
+                             int64_t n_exp, int64_t rows_per, int64_t cols,
+                             const float* x, int64_t x_stride_elems, float* y,
+                             bool upload_misses) {
+    return experts_matvec_gpu_impl(type, base, expert_stride_bytes, ids, n_exp, rows_per,
+                                   cols, x, x_stride_elems, y, upload_misses, 1);
+}
+
+bool sm89_gpu_experts_matvec_flat(uint32_t type, const uint8_t* base,
+                                  uint64_t expert_stride_bytes, const int32_t* ids,
+                                  int64_t n_exp, int64_t group_size, int64_t rows_per,
+                                  int64_t cols, const float* x, int64_t x_group_stride,
+                                  float* y, bool upload_misses) {
+    if (group_size <= 0) return false;
+    return experts_matvec_gpu_impl(type, base, expert_stride_bytes, ids, n_exp, rows_per,
+                                   cols, x, x_group_stride, y, upload_misses, group_size);
 }
 
 uint64_t sm89_gpu_resident_bytes() { return state().resident; }

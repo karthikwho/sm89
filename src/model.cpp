@@ -1176,6 +1176,621 @@ uint32_t step_token(ModelImpl& st, const ModelConfig& cfg, uint32_t token) {
     return best;
 }
 
+// ---- recurrent-state snapshot/restore (Phase 4 speculative rollback) ----
+// Fixed-size state (SSM delta 60 MiB dominates) is copied; KV/pooled/seq
+// are append-only and restored by truncation. See scout audit: 63.1 MiB.
+struct StateSnapshot {
+    std::vector<std::vector<float>> delta;      // per ssm[] entry (empty preserved)
+    std::vector<std::vector<float>> conv_hist;  // per ssm[] entry
+    std::vector<float> ple_hist;
+    struct AttnSnap {
+        size_t klen = 0, vlen = 0, plen = 0;
+        float tail[3][128] = {};
+        float dead[128] = {};
+        bool dead_set = false;
+    };
+    std::vector<AttnSnap> attn;  // per attn[] entry
+    std::vector<uint32_t> seq;
+    int64_t pos = 0;
+    // Per-position rings filled by step_batch (optional): state after
+    // position b, for rollback to an accepted prefix without replay.
+    std::vector<std::vector<std::vector<float>>> delta_pos;  // [b][ssm idx]
+    std::vector<std::vector<std::vector<float>>> conv_pos;   // [b][ssm idx]
+    std::vector<std::vector<float>> ple_pos;                 // [b]
+    struct AttnPos {
+        size_t klen = 0, vlen = 0, plen = 0;
+        float tail[3][128] = {};
+        float dead[128] = {};
+        bool dead_set = false;
+    };
+    std::vector<std::vector<AttnPos>> attn_pos;  // [b][attn idx]
+};
+
+StateSnapshot save_snapshot(ModelImpl& st, bool with_fixed = true) {
+    StateSnapshot s;
+    if (with_fixed) {
+        s.delta.resize(st.ssm.size());
+        s.conv_hist.resize(st.ssm.size());
+        for (size_t i = 0; i < st.ssm.size(); ++i) {
+            s.delta[i] = st.ssm[i].delta.s;
+            s.conv_hist[i] = st.ssm[i].conv_hist;
+        }
+    }
+    s.ple_hist = st.ple_hist;
+    s.attn.resize(st.attn.size());
+    for (size_t i = 0; i < st.attn.size(); ++i) {
+        s.attn[i].klen = st.attn[i].kcache.size();
+        s.attn[i].vlen = st.attn[i].vcache.size();
+        s.attn[i].plen = st.attn[i].pooled.size();
+        std::memcpy(s.attn[i].tail, st.attn[i].tail, sizeof(s.attn[i].tail));
+        std::memcpy(s.attn[i].dead, st.attn[i].dead, sizeof(s.attn[i].dead));
+        s.attn[i].dead_set = st.attn[i].dead_set;
+    }
+    s.seq = st.seq;
+    s.pos = st.pos;
+    return s;
+}
+
+void restore_snapshot(ModelImpl& st, const StateSnapshot& s) {
+    for (size_t i = 0; i < st.ssm.size() && i < s.delta.size(); ++i) {
+        st.ssm[i].delta.s = s.delta[i];
+        st.ssm[i].conv_hist = s.conv_hist[i];
+    }
+    st.ple_hist = s.ple_hist;
+    for (size_t i = 0; i < st.attn.size() && i < s.attn.size(); ++i) {
+        st.attn[i].kcache.resize(s.attn[i].klen);
+        st.attn[i].vcache.resize(s.attn[i].vlen);
+        st.attn[i].pooled.resize(s.attn[i].plen);
+        std::memcpy(st.attn[i].tail, s.attn[i].tail, sizeof(s.attn[i].tail));
+        std::memcpy(st.attn[i].dead, s.attn[i].dead, sizeof(s.attn[i].dead));
+        st.attn[i].dead_set = s.attn[i].dead_set;
+    }
+    st.seq = s.seq;
+    st.pos = s.pos;
+}
+
+// ---- layer-major batched step (Phase 4): processes B input tokens through
+// all layers, returning per-position greedy predictions. Weight rows are
+// read once per batch via matvec_batch / flattened experts; recurrent
+// state (SSM conv+delta, PLE hist, indexer tail/pooled, KV appends) is
+// advanced strictly in ascending position order, and attention per query
+// sees only its causal prefix — per-position math matches sequential
+// step_token. Commits seq/pos at the end (no commit on the caller's
+// behalf beyond that; rollback via save/restore_snapshot).
+// Restore to the state after `accepted` batch positions (accepted>=1 uses
+// the per-position rings; accepted==0 restores the base snapshot).
+void restore_to_position(ModelImpl& st, const StateSnapshot& base, int64_t accepted) {
+    if (accepted <= 0) {
+        restore_snapshot(st, base);
+        return;
+    }
+    const int64_t b = accepted - 1;
+    for (size_t i = 0; i < st.ssm.size(); ++i) {
+        if ((int64_t) base.delta_pos.size() > b && i < base.delta_pos[(size_t) b].size())
+            st.ssm[i].delta.s = base.delta_pos[(size_t) b][i];
+        if ((int64_t) base.conv_pos.size() > b && i < base.conv_pos[(size_t) b].size())
+            st.ssm[i].conv_hist = base.conv_pos[(size_t) b][i];
+    }
+    if ((int64_t) base.ple_pos.size() > b) st.ple_hist = base.ple_pos[(size_t) b];
+    for (size_t i = 0; i < st.attn.size() && i < base.attn.size(); ++i) {
+        if ((int64_t) base.attn_pos.size() > b && i < base.attn_pos[(size_t) b].size()) {
+            const auto& ap = base.attn_pos[(size_t) b][i];
+            st.attn[i].kcache.resize(ap.klen);
+            st.attn[i].vcache.resize(ap.vlen);
+            st.attn[i].pooled.resize(ap.plen);
+            std::memcpy(st.attn[i].tail, ap.tail, sizeof(ap.tail));
+            std::memcpy(st.attn[i].dead, ap.dead, sizeof(ap.dead));
+            st.attn[i].dead_set = ap.dead_set;
+        }
+    }
+    st.seq.resize(base.seq.size() + (size_t) accepted);
+    st.pos = base.pos + accepted;
+}
+
+std::vector<uint32_t> step_batch(ModelImpl& st, const ModelConfig& cfg, const uint32_t* tokens,
+                                 int64_t B, StateSnapshot* pos_snaps = nullptr) {
+    const int64_t N = cfg.hidden, HC = cfg.hc_count, HCD = HC * N, LR = cfg.hc_low_rank;
+    const int64_t HD = cfg.head_dim, NH = cfg.head_count, NKV = cfg.head_count_kv;
+    const int64_t kk = cfg.expert_used;
+    const float eps = (float) st.eps;
+    const int64_t pos0 = st.pos;
+    kernels::RopeSpec rope;
+    rope.dim = cfg.rope_dim;
+    for (int i = 0; i < 4; ++i) rope.sections[i] = cfg.rope_sections[i];
+    rope.freq_base = cfg.rope_freq_base;
+
+    auto seq_at = [&](int64_t p) -> int64_t {
+        if (p < pos0) return (p >= 0 && p < (int64_t) st.seq.size()) ? (int64_t) st.seq[(size_t) p] : -1;
+        const int64_t bi = p - pos0;
+        return (bi >= 0 && bi < B) ? (int64_t) tokens[bi] : -1;
+    };
+    auto mvb = [&](const TensorRef& t, const float* in, float* out) {
+        kernels::matvec_batch(t.data, t.type, t.rows(), t.cols(), in, B, out);
+    };
+    if (pos_snaps) {
+        pos_snaps->delta_pos.assign((size_t) B, std::vector<std::vector<float>>(st.ssm.size()));
+        pos_snaps->conv_pos.assign((size_t) B, std::vector<std::vector<float>>(st.ssm.size()));
+        pos_snaps->ple_pos.assign((size_t) B, {});
+        pos_snaps->attn_pos.assign((size_t) B, std::vector<StateSnapshot::AttnPos>(st.attn.size()));
+    }
+
+    std::vector<float> R((size_t) B * HCD), mixed((size_t) B * N), block_out((size_t) B * N),
+        inject((size_t) B * HC);
+    for (int64_t b = 0; b < B; ++b) {
+        const uint8_t* row =
+            st.token_embd.data + (size_t) tokens[b] * (size_t) row_bytes(st.token_embd.type, N);
+        if (type_supported_by_kernels(st.token_embd.type))
+            dequantize_row(row, st.token_embd.type, N, st.emb.data());
+        else
+            dequant_row_local(st.token_embd.type, row, N, st.emb.data());
+        for (int64_t c = 0; c < HC; ++c)
+            std::memcpy(R.data() + (size_t) b * HCD + c * N, st.emb.data(), (size_t) N * sizeof(float));
+    }
+
+    std::vector<float> ple_emb, ple_key_raw_all, ple_val_all, ple_keyn_all, ple_query_all,
+        ple_gated_all, ple_normd_all, ple_act_all;
+    std::vector<float> qkvz_all, ba_all, y_all;
+    std::vector<float> idx_raw_all, k_all, v_all, q_all, iq_all, attn_out_all, attn_gated_all;
+    std::vector<float> logits256_all, egate_all, eup_all, edown_all, sgate_all, sup_all, sdown_all;
+    std::vector<int32_t> ids_all((size_t) B * kk);
+    std::vector<float> wts_all((size_t) B * kk), wsc_all((size_t) B, 0.0f);
+    std::vector<char> drop_all((size_t) B * kk, 0);
+    std::vector<float> final_mixed_all((size_t) B * N), logits_all((size_t) B * st.vocab);
+
+    for (int64_t l = 0; l < cfg.block_count; ++l) {
+        LayerW& w = st.layers[(size_t) l];
+
+        if (st.ple_enabled && l == st.ple_layer) {
+            ple_emb.assign((size_t) B * N, 0.0f);
+            for (int64_t b = 0; b < B; ++b) {
+                const int64_t pos = pos0 + b;
+                float* emb_b = ple_emb.data() + (size_t) b * N;
+                int64_t ctxv[3];
+                ctxv[0] = (int64_t) tokens[b];
+                bool cut = false;
+                for (int s = 1; s < 3; ++s) {
+                    const int64_t t = (!cut && pos >= s) ? seq_at(pos - s) : -1;
+                    cut = cut || t < 0 || t == st.ple_eos;
+                    ctxv[s] = cut ? st.ple_eos : t;
+                }
+                for (int n = 2; n <= 3; ++n) {
+                    uint64_t mixed_h = (uint64_t) ctxv[0] * st.ple_mult[0];
+                    for (int j = 1; j < n; ++j) mixed_h ^= (uint64_t) ctxv[j] * st.ple_mult[j];
+                    const int base = (n - 2) * 8;
+                    for (int g = 0; g < 8; ++g) {
+                        const int h = base + g;
+                        const uint64_t rowid = mixed_h % st.ple_vocab[h] + st.ple_offset[h];
+                        dequant_iq4nl_block(st.ple_table.data + (size_t) rowid * st.ple_row_bytes,
+                                            emb_b + (size_t) h * st.ple_head_dim);
+                        for (int64_t blk = 1; blk < st.ple_head_dim / 32; ++blk)
+                            dequant_iq4nl_block(st.ple_table.data + (size_t) rowid * st.ple_row_bytes +
+                                                    (size_t) blk * 18,
+                                                emb_b + (size_t) h * st.ple_head_dim + (size_t) blk * 32);
+                    }
+                }
+            }
+            ple_key_raw_all.assign((size_t) B * HCD, 0.0f);
+            ple_val_all.assign((size_t) B * N, 0.0f);
+            mvb(w.ple_key, ple_emb.data(), ple_key_raw_all.data());
+            mvb(w.ple_value, ple_emb.data(), ple_val_all.data());
+            ple_keyn_all.assign((size_t) B * HCD, 0.0f);
+            ple_query_all.assign((size_t) B * HCD, 0.0f);
+            ple_gated_all.assign((size_t) B * HCD, 0.0f);
+            ple_normd_all.assign((size_t) B * HCD, 0.0f);
+            ple_act_all.assign((size_t) B * HCD, 0.0f);
+            const float inv_sqrt_n = 1.0f / std::sqrt((float) N);
+            for (int64_t b = 0; b < B; ++b) {
+                float* Rb = R.data() + (size_t) b * HCD;
+                float* keyn = ple_keyn_all.data() + (size_t) b * HCD;
+                float* query = ple_query_all.data() + (size_t) b * HCD;
+                float* gated = ple_gated_all.data() + (size_t) b * HCD;
+                float* normd = ple_normd_all.data() + (size_t) b * HCD;
+                float* act = ple_act_all.data() + (size_t) b * HCD;
+                const float* key_raw = ple_key_raw_all.data() + (size_t) b * HCD;
+                const float* val_b = ple_val_all.data() + (size_t) b * N;
+                for (int64_t c = 0; c < HC; ++c) {
+                    kernels::rms_norm(key_raw + c * N, w.ple_norm_key + c * N, keyn + c * N, N, eps);
+                    kernels::rms_norm(Rb + c * N, w.ple_norm_query + c * N, query + c * N, N, eps);
+                }
+                for (int64_t c = 0; c < HC; ++c) {
+                    double dot = 0.0;
+                    for (int64_t i = 0; i < N; ++i)
+                        dot += (double) keyn[(size_t) c * N + i] * (double) query[(size_t) c * N + i];
+                    const float s = (float) dot * inv_sqrt_n;
+                    const float mag = std::sqrt(std::max(std::fabs(s), 1e-6f));
+                    const float sign = (float) ((s > 0.0f) - (s < 0.0f));
+                    const float gate = sigmoidf(sign * mag);
+                    for (int64_t i = 0; i < N; ++i) gated[(size_t) c * N + i] = val_b[i] * gate;
+                }
+                for (int64_t c = 0; c < HC; ++c)
+                    kernels::rms_norm(gated + c * N, w.ple_norm_conv + c * N, normd + c * N, N, eps);
+                for (int64_t cidx = 0; cidx < HCD; ++cidx) {
+                    const float* hist_c = st.ple_hist.data() + cidx * 9;
+                    const float* wk = w.ple_conv_f.data() + cidx * 4;
+                    const float sum = wk[0] * hist_c[0] + wk[1] * hist_c[3] + wk[2] * hist_c[6] +
+                                      wk[3] * normd[(size_t) cidx];
+                    act[(size_t) cidx] = sum / (1.0f + std::exp(-sum));
+                }
+                for (int64_t i = 0; i < HCD; ++i) Rb[i] = Rb[i] + (gated[i] + act[i]);
+                for (int64_t cidx = 0; cidx < HCD; ++cidx) {
+                    float* hist_c = st.ple_hist.data() + cidx * 9;
+                    for (int r = 0; r < 8; ++r) hist_c[r] = hist_c[r + 1];
+                    hist_c[8] = normd[(size_t) cidx];
+                }
+                if (pos_snaps) pos_snaps->ple_pos[(size_t) b] = st.ple_hist;
+            }
+        }
+
+        for (int64_t b = 0; b < B; ++b)
+            hc_read(st, R.data() + (size_t) b * HCD, w.hc_attn_norm, w.hc_attn_down_inject,
+                    w.hc_attn_up, N, HCD, LR, true, mixed.data() + (size_t) b * N,
+                    inject.data() + (size_t) b * HC);
+
+        if (cfg.recurrent_layers[(size_t) l]) {
+            qkvz_all.assign((size_t) B * (st.ssm_channels + st.ssm_val), 0.0f);
+            ba_all.assign((size_t) B * 2 * st.ssm_v, 0.0f);
+            y_all.assign((size_t) B * st.ssm_val, 0.0f);
+            mvb(w.attn_qkv_gate, mixed.data(), qkvz_all.data());
+            mvb(w.ssm_beta_alpha, mixed.data(), ba_all.data());
+            SsmRuntime& sr = st.ssm[(size_t) l];
+            const int64_t qk = st.ssm_state * st.ssm_k;
+            const float qscale = 1.0f / std::sqrt((float) st.ssm_state);
+            for (int64_t b = 0; b < B; ++b) {
+                float* qkv = qkvz_all.data() + (size_t) b * (st.ssm_channels + st.ssm_val);
+                float* z = qkv + st.ssm_channels;
+                float* ba = ba_all.data() + (size_t) b * 2 * st.ssm_v;
+                kernels::causal_conv1d_step(qkv, w.ssm_conv, nullptr, sr.conv_hist.data(),
+                                            st.convout.data(), st.ssm_channels, st.ssm_convk);
+                silu_inplace(st.convout.data(), st.ssm_channels);
+                float* q = st.convout.data();
+                float* k = st.convout.data() + qk;
+                float* v = st.convout.data() + 2 * qk;
+                l2_norm_rows(q, st.ssm_k, st.ssm_state, eps);
+                l2_norm_rows(k, st.ssm_k, st.ssm_state, eps);
+                for (int64_t h = 0; h < st.ssm_v; ++h) {
+                    st.beta[(size_t) h] = sigmoidf(ba[h]);
+                    st.gate_log[(size_t) h] = softplusf(ba[st.ssm_v + h] + w.ssm_dt[h]) * w.ssm_a[h];
+                }
+                for (int64_t h = 0; h < st.ssm_v; ++h) {
+                    const int64_t kh = h % st.ssm_k;
+                    for (int64_t i = 0; i < st.ssm_state; ++i) {
+                        st.qexp[(size_t) h * st.ssm_state + i] = q[(size_t) kh * st.ssm_state + i] * qscale;
+                        st.kexp[(size_t) h * st.ssm_state + i] = k[(size_t) kh * st.ssm_state + i];
+                    }
+                }
+                kernels::gated_delta_step(sr.delta, st.qexp.data(), st.kexp.data(), v, st.beta.data(),
+                                          st.gate_log.data(), st.o4096.data(), st.ssm_v, st.ssm_state,
+                                          st.ssm_state);
+                if (pos_snaps) {
+                    pos_snaps->delta_pos[(size_t) b][(size_t) l] = sr.delta.s;
+                    pos_snaps->conv_pos[(size_t) b][(size_t) l] = sr.conv_hist;
+                }
+                float* yb = y_all.data() + (size_t) b * st.ssm_val;
+                for (int64_t h = 0; h < st.ssm_v; ++h) {
+                    kernels::rms_norm(st.o4096.data() + h * st.ssm_state, w.ssm_norm,
+                                      yb + h * st.ssm_state, st.ssm_state, eps);
+                    for (int64_t i = 0; i < st.ssm_state; ++i) {
+                        const float zv = z[(size_t) h * st.ssm_state + i];
+                        yb[(size_t) h * st.ssm_state + i] *= sigmoidf(zv);
+                    }
+                }
+            }
+            mvb(w.ssm_out, y_all.data(), block_out.data());
+        } else {
+            AttnRuntime& ar = st.attn[(size_t) l];
+            const int64_t block = cfg.compress_ratios[(size_t) l] > 0 ? cfg.compress_ratios[(size_t) l] : 4;
+            idx_raw_all.assign((size_t) B * st.idx_dim, 0.0f);
+            k_all.assign((size_t) B * NKV * HD, 0.0f);
+            v_all.assign((size_t) B * NKV * HD, 0.0f);
+            q_all.assign((size_t) B * NH * 2 * HD, 0.0f);
+            iq_all.assign((size_t) B * st.idx_heads * st.idx_dim, 0.0f);
+            attn_out_all.assign((size_t) B * NH * HD, 0.0f);
+            attn_gated_all.assign((size_t) B * NH * HD, 0.0f);
+            mvb(w.idx_k, mixed.data(), idx_raw_all.data());
+            mvb(w.attn_k, mixed.data(), k_all.data());
+            mvb(w.attn_v, mixed.data(), v_all.data());
+            mvb(w.attn_q, mixed.data(), q_all.data());
+            mvb(w.idx_q, mixed.data(), iq_all.data());
+            const float scale = 1.0f / std::sqrt((float) HD);
+            for (int64_t b = 0; b < B; ++b) {
+                const int64_t pos = pos0 + b;
+                const float* idx_raw = idx_raw_all.data() + (size_t) b * st.idx_dim;
+                const int64_t slot = pos % block;
+                if (pos == 0 && !ar.dead_set) {
+                    kernels::rms_norm(idx_raw, w.idx_k_norm, ar.dead, st.idx_dim, eps);
+                    ar.dead_set = true;
+                }
+                if (slot < block - 1) {
+                    std::memcpy(ar.tail[(size_t) slot], idx_raw, (size_t) st.idx_dim * sizeof(float));
+                } else {
+                    if (st.idx_dim > 256) throw std::runtime_error("model: idx_dim > 256 unsupported");
+                    float meanv[256];
+                    for (int64_t i = 0; i < st.idx_dim; ++i) meanv[i] = idx_raw[i];
+                    for (int64_t s2 = 0; s2 < block - 1; ++s2)
+                        for (int64_t i = 0; i < st.idx_dim; ++i) meanv[i] += ar.tail[(size_t) s2][(size_t) i];
+                    const float inv_b = 1.0f / (float) block;
+                    for (int64_t i = 0; i < st.idx_dim; ++i) meanv[i] *= inv_b;
+                    float pooled_new[256];
+                    kernels::rms_norm(meanv, w.idx_k_norm, pooled_new, st.idx_dim, eps);
+                    rope_heads(pooled_new, 1, st.idx_dim, pos - (block - 1), rope, st.packed_one);
+                    ar.pooled.insert(ar.pooled.end(), pooled_new, pooled_new + st.idx_dim);
+                }
+                std::memcpy(st.kcur.data(), k_all.data() + (size_t) b * NKV * HD,
+                            (size_t) NKV * HD * sizeof(float));
+                std::memcpy(st.vcur.data(), v_all.data() + (size_t) b * NKV * HD,
+                            (size_t) NKV * HD * sizeof(float));
+                float* qfull_b = q_all.data() + (size_t) b * NH * 2 * HD;
+                for (int64_t h = 0; h < NKV; ++h)
+                    kernels::rms_norm(st.kcur.data() + h * HD, w.attn_k_norm, st.kcur.data() + h * HD, HD, eps);
+                rope_heads(st.kcur.data(), NKV, HD, pos, rope, st.packed_k);
+                ar.kcache.insert(ar.kcache.end(), st.kcur.begin(), st.kcur.end());
+                ar.vcache.insert(ar.vcache.end(), st.vcur.begin(), st.vcur.end());
+                if (pos_snaps) {
+                    auto& ap = pos_snaps->attn_pos[(size_t) b][(size_t) l];
+                    ap.klen = ar.kcache.size();
+                    ap.vlen = ar.vcache.size();
+                    ap.plen = ar.pooled.size();
+                    std::memcpy(ap.tail, ar.tail, sizeof(ap.tail));
+                    std::memcpy(ap.dead, ar.dead, sizeof(ap.dead));
+                    ap.dead_set = ar.dead_set;
+                }
+                for (int64_t h = 0; h < NH; ++h)
+                    kernels::rms_norm(qfull_b + h * 2 * HD, w.attn_q_norm, st.attn_gated.data() + h * HD, HD, eps);
+                rope_heads(st.attn_gated.data(), NH, HD, pos, rope, st.packed_q);
+                std::memcpy(st.qidx.data(), iq_all.data() + (size_t) b * st.idx_heads * st.idx_dim,
+                            (size_t) st.idx_heads * st.idx_dim * sizeof(float));
+                for (int64_t h = 0; h < st.idx_heads; ++h)
+                    kernels::rms_norm(st.qidx.data() + h * st.idx_dim, w.idx_q_norm,
+                                      st.qidx.data() + h * st.idx_dim, st.idx_dim, eps);
+                rope_heads(st.qidx.data(), st.idx_heads, st.idx_dim, pos, rope, st.packed_iq);
+                const int64_t n_kv = pos + 1;
+                const int64_t n_bid = n_kv / block;
+                st.block_scores.assign((size_t) n_bid + 1, 0.0f);
+                auto block_score = [&](const float* key) {
+                    float s = 0.0f;
+                    for (int64_t h = 0; h < st.idx_heads; ++h) {
+                        float d = 0.0f;
+                        const float* qh = st.qidx.data() + h * st.idx_dim;
+                        for (int64_t i = 0; i < st.idx_dim; ++i) d += key[i] * qh[i];
+                        if (d > 0.0f) s += d;
+                    }
+                    return s;
+                };
+                for (int64_t bb2 = 0; bb2 < n_bid; ++bb2)
+                    st.block_scores[(size_t) bb2] = block_score(ar.pooled.data() + (size_t) bb2 * st.idx_dim);
+                if (n_kv % block != 0) st.block_scores[(size_t) n_bid] = block_score(ar.dead) + 1e9f;
+                const int64_t width = std::min(n_kv, st.idx_topk + block - 1);
+                st.sel_ids.clear();
+                if (n_kv <= width) {
+                    for (int64_t i = 0; i < n_kv; ++i) st.sel_ids.push_back((int) i);
+                } else {
+                    std::vector<int> ids((size_t) n_kv);
+                    for (int64_t i = 0; i < n_kv; ++i) ids[(size_t) i] = (int) i;
+                    auto cell_score = [&](int cell) { return st.block_scores[(size_t) std::min<int64_t>(cell / block, n_bid)]; };
+                    std::nth_element(ids.begin(), ids.begin() + width, ids.end(), [&](int a2, int b2) {
+                        const float sa = cell_score(a2), sb = cell_score(b2);
+                        if (sa != sb) return sa > sb;
+                        return a2 < b2;
+                    });
+                    ids.resize((size_t) width);
+                    std::sort(ids.begin(), ids.end());
+                    st.sel_ids = std::move(ids);
+                }
+                st.att_scores.assign(st.sel_ids.size(), 0.0f);
+                float* oh_all = attn_out_all.data() + (size_t) b * NH * HD;
+                for (int64_t h = 0; h < NH; ++h) {
+                    const int64_t kvh = h / (NH / NKV);
+                    const float* qh = st.attn_gated.data() + h * HD;
+                    for (size_t j = 0; j < st.sel_ids.size(); ++j) {
+                        const float* kk = ar.kcache.data() + ((size_t) st.sel_ids[j] * NKV + kvh) * HD;
+                        float d = 0.0f;
+                        for (int64_t i = 0; i < HD; ++i) d += qh[i] * kk[i];
+                        st.att_scores[j] = d * scale;
+                    }
+                    kernels::softmax(st.att_scores.data(), (int64_t) st.sel_ids.size());
+                    float* oh = oh_all + h * HD;
+                    std::memset(oh, 0, (size_t) HD * sizeof(float));
+                    for (size_t j = 0; j < st.sel_ids.size(); ++j) {
+                        const float wgt = st.att_scores[j];
+                        if (wgt == 0.0f) continue;
+                        const float* vv = ar.vcache.data() + ((size_t) st.sel_ids[j] * NKV + kvh) * HD;
+                        for (int64_t i = 0; i < HD; ++i) oh[i] += wgt * vv[i];
+                    }
+                    const float* gate_h = qfull_b + h * 2 * HD + HD;
+                    for (int64_t i = 0; i < HD; ++i) oh[i] *= sigmoidf(gate_h[i]);
+                }
+                std::memcpy(attn_gated_all.data() + (size_t) b * NH * HD, oh_all,
+                            (size_t) NH * HD * sizeof(float));
+            }
+            mvb(w.attn_output, attn_gated_all.data(), block_out.data());
+        }
+
+        for (int64_t b = 0; b < B; ++b)
+            hc_combine(R.data() + (size_t) b * HCD, block_out.data() + (size_t) b * N,
+                       inject.data() + (size_t) b * HC, N, HC);
+
+        for (int64_t b = 0; b < B; ++b)
+            hc_read(st, R.data() + (size_t) b * HCD, w.hc_ffn_norm, w.hc_ffn_down_inject,
+                    w.hc_ffn_up, N, HCD, LR, true, mixed.data() + (size_t) b * N,
+                    inject.data() + (size_t) b * HC);
+
+        {
+            std::memset(block_out.data(), 0, (size_t) B * N * sizeof(float));
+            logits256_all.assign((size_t) B * cfg.expert_count, 0.0f);
+            mvb(w.ffn_gate_inp, mixed.data(), logits256_all.data());
+            const int64_t rows_per = w.ffn_gate_exps.rows();
+            const int64_t ffn = cfg.expert_ffn;
+            std::vector<float> probs((size_t) cfg.expert_count);
+            std::vector<char> taken((size_t) cfg.expert_count);
+            for (int64_t b = 0; b < B; ++b) {
+                const int64_t pos = pos0 + b;
+                float* lg = logits256_all.data() + (size_t) b * cfg.expert_count;
+                float mx = lg[0];
+                for (int64_t e = 1; e < cfg.expert_count; ++e) mx = std::max(mx, lg[(size_t) e]);
+                double sum = 0.0;
+                for (int64_t e = 0; e < cfg.expert_count; ++e) {
+                    const double p = std::exp((double) lg[(size_t) e] - (double) mx);
+                    probs[(size_t) e] = (float) p;
+                    sum += p;
+                }
+                for (int64_t e = 0; e < cfg.expert_count; ++e)
+                    probs[(size_t) e] = (float) ((double) probs[(size_t) e] / sum);
+                std::fill(taken.begin(), taken.end(), 0);
+                int32_t* ids_b = ids_all.data() + (size_t) b * kk;
+                float* wts_b = wts_all.data() + (size_t) b * kk;
+                for (int64_t i = 0; i < kk; ++i) {
+                    float bv = -INFINITY;
+                    int bi = (int) cfg.expert_count;
+                    for (int64_t e = 0; e < cfg.expert_count; ++e) {
+                        if (taken[(size_t) e]) continue;
+                        const float pe = probs[(size_t) e];
+                        if (pe > bv) { bv = pe; bi = (int) e; }
+                    }
+                    ids_b[i] = bi;
+                    wts_b[i] = bv;
+                    taken[(size_t) bi] = 1;
+                }
+                double wsum = 0.0;
+                for (int64_t i = 0; i < kk; ++i) wsum += (double) wts_b[i];
+                const double wsc = std::max(wsum, 6.103515625e-05);
+                wsc_all[(size_t) b] = (float) wsc;
+                char* drop_b = drop_all.data() + (size_t) b * kk;
+                if (cfg.route_tail_skip > 0 && pos >= st.route_from_pos) {
+                    for (int64_t i = 0; i < kk; ++i) {
+                        int64_t rank = 0;
+                        for (int64_t j = 0; j < kk; ++j)
+                            if (wts_b[j] > wts_b[i] || (wts_b[j] == wts_b[i] && j < i)) ++rank;
+                        const bool held = !cfg.route_held.empty() &&
+                                          cfg.route_held[(size_t) l * (size_t) cfg.expert_count +
+                                                         (size_t) ids_b[i]] != 0;
+                        drop_b[i] = !held && rank >= cfg.route_tail_skip;
+                    }
+                }
+                if (FILE* dfp = routing_dump_fp()) {
+                    std::fprintf(dfp, "R pos=%lld layer=%lld ids=", (long long) pos, (long long) l);
+                    for (int64_t i = 0; i < kk; ++i)
+                        std::fprintf(dfp, "%s%d", i ? "," : "", drop_b[i] ? -1 : (int) ids_b[i]);
+                    std::fprintf(dfp, " wts=");
+                    for (int64_t i = 0; i < kk; ++i)
+                        std::fprintf(dfp, "%s%.9g", i ? "," : "",
+                                     drop_b[i] ? 0.0f : (float) ((double) wts_b[i] / wsc));
+                    std::fprintf(dfp, "\n");
+                }
+            }
+            const uint64_t gstride = (uint64_t) rows_per * (uint64_t) row_bytes(w.ffn_gate_exps.type, N);
+            const uint64_t ustride = (uint64_t) rows_per * (uint64_t) row_bytes(w.ffn_up_exps.type, N);
+            const uint64_t dstride =
+                (uint64_t) w.ffn_down_exps.rows() * (uint64_t) row_bytes(w.ffn_down_exps.type, ffn);
+            egate_all.assign((size_t) B * kk * ffn, 0.0f);
+            eup_all.assign((size_t) B * kk * ffn, 0.0f);
+            edown_all.assign((size_t) B * kk * N, 0.0f);
+            bool grouped =
+                kernels::experts_matvec_flat(w.ffn_gate_exps.type, w.ffn_gate_exps.data, gstride,
+                                             ids_all.data(), B * kk, kk, ffn, N, mixed.data(), N,
+                                             egate_all.data()) &&
+                kernels::experts_matvec_flat(w.ffn_up_exps.type, w.ffn_up_exps.data, ustride,
+                                             ids_all.data(), B * kk, kk, ffn, N, mixed.data(), N,
+                                             eup_all.data());
+            if (grouped) {
+                kernels::silu_mul(egate_all.data(), eup_all.data(), B * kk * ffn);
+                grouped = kernels::experts_matvec_flat(
+                    w.ffn_down_exps.type, w.ffn_down_exps.data, dstride, ids_all.data(), B * kk, 1,
+                    N, ffn, egate_all.data(), ffn, edown_all.data());
+            }
+            if (grouped) {
+                for (int64_t idx = 0; idx < B * kk; ++idx) {
+                    const int64_t b = idx / kk;
+                    if (drop_all[(size_t) idx]) continue;
+                    const float wgt = (float) ((double) wts_all[(size_t) idx] / (double) wsc_all[(size_t) b]);
+                    float* out = block_out.data() + (size_t) b * N;
+                    const float* ed = edown_all.data() + (size_t) idx * N;
+                    for (int64_t j = 0; j < N; ++j) out[j] += wgt * ed[j];
+                }
+            } else {
+                for (int64_t b = 0; b < B; ++b) {
+                    float* out = block_out.data() + (size_t) b * N;
+                    const float* mixed_b = mixed.data() + (size_t) b * N;
+                    for (int64_t i = 0; i < kk; ++i) {
+                        if (drop_all[(size_t) b * kk + i]) continue;
+                        const int e = ids_all[(size_t) b * kk + i];
+                        const float wgt =
+                            (float) ((double) wts_all[(size_t) b * kk + i] / (double) wsc_all[(size_t) b]);
+                        const uint8_t* gbase = w.ffn_gate_exps.data + (size_t) e * (size_t) rows_per *
+                                                                               (size_t) row_bytes(w.ffn_gate_exps.type, N);
+                        const uint8_t* ubase = w.ffn_up_exps.data + (size_t) e * (size_t) rows_per *
+                                                                          (size_t) row_bytes(w.ffn_up_exps.type, N);
+                        const uint8_t* dbase = w.ffn_down_exps.data + (size_t) e * (size_t) w.ffn_down_exps.rows() *
+                                                                             (size_t) row_bytes(w.ffn_down_exps.type, ffn);
+                        mv_rows(gbase, w.ffn_gate_exps.type, N, 0, ffn, mixed_b, st.egate.data());
+                        mv_rows(ubase, w.ffn_up_exps.type, N, 0, ffn, mixed_b, st.eup.data());
+                        kernels::silu_mul(st.egate.data(), st.eup.data(), ffn);
+                        mv_rows(dbase, w.ffn_down_exps.type, ffn, 0, N, st.egate.data(), st.edown.data());
+                        for (int64_t j = 0; j < N; ++j) out[j] += wgt * st.edown[(size_t) j];
+                    }
+                }
+            }
+            sgate_all.assign((size_t) B * cfg.shared_expert_ffn, 0.0f);
+            sup_all.assign((size_t) B * cfg.shared_expert_ffn, 0.0f);
+            sdown_all.assign((size_t) B * N, 0.0f);
+            mvb(w.ffn_gate_shexp, mixed.data(), sgate_all.data());
+            mvb(w.ffn_up_shexp, mixed.data(), sup_all.data());
+            kernels::silu_mul(sgate_all.data(), sup_all.data(), B * cfg.shared_expert_ffn);
+            mvb(w.ffn_down_shexp, sgate_all.data(), sdown_all.data());
+            for (int64_t b = 0; b < B; ++b) {
+                const float* mixed_b = mixed.data() + (size_t) b * N;
+                double sg = 0.0;
+                for (int64_t j = 0; j < N; ++j) sg += (double) w.ffn_gate_inp_shexp[j] * (double) mixed_b[j];
+                const float sgw = sigmoidf((float) sg);
+                float* out = block_out.data() + (size_t) b * N;
+                const float* sd = sdown_all.data() + (size_t) b * N;
+                for (int64_t j = 0; j < N; ++j) out[j] += sgw * sd[j];
+            }
+        }
+
+        for (int64_t b = 0; b < B; ++b)
+            hc_combine(R.data() + (size_t) b * HCD, block_out.data() + (size_t) b * N,
+                       inject.data() + (size_t) b * HC, N, HC);
+    }
+
+    for (int64_t b = 0; b < B; ++b)
+        hc_read(st, R.data() + (size_t) b * HCD, st.out_hc_norm, st.out_hc_down, st.out_hc_up, N,
+                HCD, LR, false, final_mixed_all.data() + (size_t) b * N, nullptr);
+    mvb(st.output, final_mixed_all.data(), logits_all.data());
+    std::vector<uint32_t> preds((size_t) B);
+    for (int64_t b = 0; b < B; ++b) {
+        const float* lg = logits_all.data() + (size_t) b * st.vocab;
+        uint32_t best = 0;
+        float bv = lg[0];
+        for (uint32_t i = 1; i < st.vocab; ++i)
+            if (lg[i] > bv) { bv = lg[i]; best = i; }
+        preds[(size_t) b] = best;
+        if (logits_dump_on() || routing_dump_fp()) {
+            uint32_t top_ids[5] = {};
+            float top_vals[5] = {};
+            int n_top = 0;
+            for (uint32_t i = 0; i < st.vocab; ++i) {
+                float v = lg[i];
+                int at = n_top;
+                for (int k = 0; k < n_top; ++k)
+                    if (v > top_vals[k]) { at = k; break; }
+                if (at < 5) {
+                    for (int k = std::min(n_top, 4); k > at; --k) { top_ids[k] = top_ids[k - 1]; top_vals[k] = top_vals[k - 1]; }
+                    top_ids[at] = i;
+                    top_vals[at] = v;
+                    if (n_top < 5) ++n_top;
+                }
+            }
+            FILE* out = routing_dump_fp() ? routing_dump_fp() : stderr;
+            std::fprintf(out, "L pos=%lld top=", (long long) (pos0 + b));
+            for (int k = 0; k < n_top; ++k) std::fprintf(out, "%s%u:%.9g", k ? "," : "", top_ids[k], (double) top_vals[k]);
+            std::fprintf(out, "\n");
+        }
+    }
+    for (int64_t b = 0; b < B; ++b) st.seq.push_back(tokens[b]);
+    st.pos = pos0 + B;
+    return preds;
+}
+
 }  // namespace
 
 std::vector<uint32_t> Model::generate(const std::vector<uint32_t>& prompt, int max_new,
@@ -1193,17 +1808,117 @@ std::vector<uint32_t> Model::generate(const std::vector<uint32_t>& prompt, int m
     if (const char* e = std::getenv("SM89_ROUTE_FROM_POS"))
         st.route_from_pos = std::atoll(e);  // diagnostic override (oracle parity)
     uint32_t next = 0;
-    for (uint32_t tok : prompt) {
-        if (tok >= st.vocab) throw std::runtime_error("model: prompt token out of vocab");
-        next = step_token(st, cfg_, tok);
+    {
+        static const int64_t batch_prefill = [] {
+            const char* e = std::getenv("SM89_BATCH_PREFILL");
+            return e ? (int64_t) std::atoll(e) : 0;
+        }();
+        if (batch_prefill >= 1) {
+            for (size_t i = 0; i < prompt.size();) {
+                const int64_t chunk = std::min<int64_t>(batch_prefill, (int64_t) (prompt.size() - i));
+                for (int64_t k = 0; k < chunk; ++k)
+                    if (prompt[i + (size_t) k] >= st.vocab)
+                        throw std::runtime_error("model: prompt token out of vocab");
+                std::vector<uint32_t> preds = step_batch(st, cfg_, prompt.data() + i, chunk);
+                next = preds.back();
+                i += (size_t) chunk;
+            }
+        } else {
+            for (uint32_t tok : prompt) {
+                if (tok >= st.vocab) throw std::runtime_error("model: prompt token out of vocab");
+                next = step_token(st, cfg_, tok);
+            }
+        }
     }
     std::vector<uint32_t> out;
     out.reserve((size_t) max_new);
+    static const int64_t spec_d = [] {
+        const char* e = std::getenv("SM89_SPECULATIVE");
+        return e ? (int64_t) std::atoll(e) : 0;
+    }();
+    static const bool batch_decode = std::getenv("SM89_BATCH_DECODE") != nullptr;
+    if (spec_d > 0) {
+        // Speculative verification (Phase 4): n-gram draft + batched
+        // verify via step_batch; rollback = snapshot restore + B=1 replay
+        // of the accepted prefix. Output is greedy w.r.t. batched-step
+        // numerics (self-consistent; sequential step_token remains the
+        // Tier-A reference path).
+        auto ngram_draft = [](const std::vector<uint32_t>& ctx, int64_t want) {
+            for (int64_t L = 16; L >= 1; --L) {
+                if ((int64_t) ctx.size() < L + 1) continue;
+                const size_t suf = ctx.size() - (size_t) L;
+                const int64_t p_min = std::max<int64_t>(0, (int64_t) suf - 8192);
+                for (int64_t p = (int64_t) suf - 1; p >= p_min; --p) {
+                    bool match = true;
+                    for (int64_t k = 0; k < L; ++k)
+                        if (ctx[(size_t) p + (size_t) k] != ctx[suf + (size_t) k]) { match = false; break; }
+                    if (!match) continue;
+                    std::vector<uint32_t> d;
+                    for (int64_t k = 0; k < want && (size_t) (p + L + k) < ctx.size(); ++k)
+                        d.push_back(ctx[(size_t) (p + L + k)]);
+                    if (!d.empty()) return d;
+                }
+            }
+            return std::vector<uint32_t>{};
+        };
+        std::vector<uint32_t> ctx = prompt;
+        ctx.push_back(next);
+        uint32_t cur = next;
+        // cur is emitted-but-not-fed at every round top (initially the
+        // prefill prediction; later rounds' bonus, emitted last round).
+        out.push_back(cur);
+        if (on_token) on_token(cur);
+        if (cur == cfg_.eos_id) return out;
+        bool stop = false;
+        while ((int64_t) out.size() < max_new && !stop) {
+            std::vector<uint32_t> draft = ngram_draft(ctx, spec_d);
+            const int64_t remaining = (int64_t) max_new - (int64_t) out.size();
+            int64_t d = std::min<int64_t>({(int64_t) draft.size(), spec_d, remaining - 1});
+            if (d < 0) d = 0;
+            StateSnapshot snap = save_snapshot(st, false);  // rings cover rollback; base = seq/pos/lens only
+            std::vector<uint32_t> inputs;
+            inputs.push_back(cur);
+            for (int64_t i = 0; i < d; ++i) inputs.push_back(draft[(size_t) i]);
+            std::vector<uint32_t> preds =
+                step_batch(st, cfg_, inputs.data(), (int64_t) inputs.size(), &snap);
+            int64_t accepted = 0;
+            while (accepted < d && preds[(size_t) accepted] == draft[(size_t) accepted]) ++accepted;
+            const uint32_t bonus = preds[(size_t) accepted];
+            if (std::getenv("SM89_SPEC_DEBUG")) {
+                std::fprintf(stderr, "spec round out=%zu cur=%u draft=", out.size(), cur);
+                for (uint32_t t : draft) std::fprintf(stderr, "%u,", t);
+                std::fprintf(stderr, " preds=");
+                for (uint32_t t : preds) std::fprintf(stderr, "%u,", t);
+                std::fprintf(stderr, " accepted=%lld bonus=%u\n", (long long) accepted, bonus);
+            }
+            // Keep cur + accepted draft inputs (accepted+1 positions); the
+            // bonus token is emitted but not yet fed.
+            if (accepted < d) restore_to_position(st, snap, accepted + 1);
+            std::vector<uint32_t> emit;
+            for (int64_t i = 0; i < accepted; ++i) emit.push_back(draft[(size_t) i]);
+            emit.push_back(bonus);
+            for (uint32_t t : emit) {
+                out.push_back(t);
+                ctx.push_back(t);
+                if (on_token) on_token(t);
+                if (t == cfg_.eos_id) { stop = true; break; }
+            }
+            cur = bonus;
+        }
+        return out;
+    }
     for (int i = 0; i < max_new; ++i) {
         out.push_back(next);
         if (on_token) on_token(next);
         if (next == cfg_.eos_id) break;
-        if (i + 1 < max_new) next = step_token(st, cfg_, next);
+        if (i + 1 < max_new) {
+            if (batch_decode) {
+                std::vector<uint32_t> p1 = step_batch(st, cfg_, &next, 1);
+                next = p1[0];
+            } else {
+                next = step_token(st, cfg_, next);
+            }
+        }
     }
     return out;
 }

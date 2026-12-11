@@ -24,6 +24,13 @@ bool sm89_gpu_experts_matvec(uint32_t type, const uint8_t* base,
                              const float* x, int64_t x_stride_elems, float* y,
                              bool upload_misses);
 
+// Flattened variant: entry i reads x + (i / group_size) * x_group_stride.
+bool sm89_gpu_experts_matvec_flat(uint32_t type, const uint8_t* base,
+                                  uint64_t expert_stride_bytes, const int32_t* ids,
+                                  int64_t n_exp, int64_t group_size, int64_t rows_per,
+                                  int64_t cols, const float* x, int64_t x_group_stride,
+                                  float* y, bool upload_misses);
+
 // Upload one expert slice into the LRU cache (promotion after CPU compute).
 // Returns false if it does not fit / GPU unavailable.
 bool sm89_gpu_promote_expert(uint32_t type, const uint8_t* slice, uint64_t bytes);

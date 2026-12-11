@@ -45,6 +45,16 @@ bool experts_matvec(uint32_t type, const uint8_t* base, uint64_t expert_stride_b
                     const int32_t* ids, int64_t n_exp, int64_t rows_per, int64_t cols,
                     const float* x, int64_t x_stride_elems, float* y);
 
+// Flattened grouped experts for batched steps: entries [0, n_exp) in order,
+// entry i uses expert ids[i] and input x + (i / group_size) *
+// x_group_stride_elems (x_group_stride==0 shares one input). E.g. gate/up
+// for a batch of B positions x kk experts: n_exp=B*kk, group_size=kk,
+// x=mixed[B][N], stride=N; down: group_size=1, stride=ffn over gated acts.
+bool experts_matvec_flat(uint32_t type, const uint8_t* base, uint64_t expert_stride_bytes,
+                         const int32_t* ids, int64_t n_exp, int64_t group_size,
+                         int64_t rows_per, int64_t cols, const float* x,
+                         int64_t x_group_stride_elems, float* y);
+
 // Run fn(begin, end) over a partition of [0, n) on the persistent thread
 // pool (serial when threads==1 or work_elems is below the pool threshold).
 // fn must be safe to call concurrently on disjoint ranges.
