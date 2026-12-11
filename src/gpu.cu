@@ -1105,6 +1105,17 @@ bool sm89_gpu_promote_expert(uint32_t type, const uint8_t* slice, uint64_t bytes
     return upload(slice, (size_t)bytes, type, true, &dev);
 }
 
+// DP4A grouped path: opt-in (SM89_GPU_DP4A=1). Measured slower than float
+// kernels in upload mode (209.9s vs 191.0s warm prefill3600 B=64, upload-bound);
+// kept for resident-expert paths where upload churn is absent.
+static bool dp4a_wanted() {
+    static const bool yes = [] {
+        const char* e = std::getenv("SM89_GPU_DP4A");
+        return e && e[0] == '1';
+    }();
+    return yes;
+}
+
 static bool experts_matvec_gpu_impl(uint32_t type, const uint8_t* base,
                                     uint64_t expert_stride_bytes, const int32_t* ids,
                                     int64_t n_exp, int64_t rows_per, int64_t cols,
@@ -1151,13 +1162,7 @@ static bool experts_matvec_gpu_impl(uint32_t type, const uint8_t* base,
     const int64_t total_rows = n_exp * rows_per;
     const int grid = (int)((total_rows + warps_per_block - 1) / warps_per_block);
     bool dp4a_done = false;
-    // DP4A grouped path measured slower than float kernels in upload mode
-    // (209.9s vs 191.0s warm prefill3600 B=64): upload-bound, quantize launch
-    // adds overhead. Opt-in only (SM89_GPU_DP4A=1) until experts are resident.
-    static const bool dp4a_enabled = [] {
-        const char* e = std::getenv("SM89_GPU_DP4A");
-        return e && e[0] == '1';
-    }();
+    const bool dp4a_enabled = dp4a_wanted();
     if (dp4a_enabled && (type == 12 || type == 13) && cols % 256 == 0 &&
         (x_stride_elems == 0 || x_stride_elems == cols)) {
         const int64_t n_groups = x_stride_elems ? (n_exp + x_group - 1) / x_group : 1;
@@ -1274,23 +1279,53 @@ bool sm89_gpu_experts_launch_resident(uint32_t type, const uint8_t* base,
     const int warps_per_block = 8;
     const int64_t total_rows = n_sub * rows_per;
     const int grid = (int) ((total_rows + warps_per_block - 1) / warps_per_block);
-    if (type == 23) {
-        matvec_grouped_kernel<23><<<grid, warps_per_block * 32>>>(
-            (const uint8_t* const*) st.pbuf, (const float*) st.xbuf, (float*) st.ybuf,
-            (int) rows_per, (int) cols, rb, (int) total_rows, (int) x_stride, 1,
-            (const int32_t*) st.xidxbuf);
-    } else if (type == 13) {
-        matvec_grouped_kernel<13><<<grid, warps_per_block * 32>>>(
-            (const uint8_t* const*) st.pbuf, (const float*) st.xbuf, (float*) st.ybuf,
-            (int) rows_per, (int) cols, rb, (int) total_rows, (int) x_stride, 1,
-            (const int32_t*) st.xidxbuf);
-    } else if (type == 12) {
-        matvec_grouped_kernel<12><<<grid, warps_per_block * 32>>>(
-            (const uint8_t* const*) st.pbuf, (const float*) st.xbuf, (float*) st.ybuf,
-            (int) rows_per, (int) cols, rb, (int) total_rows, (int) x_stride, 1,
-            (const int32_t*) st.xidxbuf);
-    } else {
-        return false;
+    bool dp4a_done = false;
+    if (dp4a_wanted() && (type == 12 || type == 13) && cols % 256 == 0 &&
+        (x_stride == 0 || x_stride == cols)) {
+        const int64_t n_groups = x_stride ? (max_xg + 1) : 1;
+        const int64_t nblocks = cols / 256;
+        if (ensure_buffer(&st.qbuf, &st.qcap, (size_t) (n_groups * cols)) &&
+            ensure_buffer(&st.abuf, &st.acap, (size_t) (n_groups * nblocks) * sizeof(float)) &&
+            ensure_buffer(&st.bsumbuf, &st.bsumcap,
+                          (size_t) (n_groups * nblocks * 16) * sizeof(int16_t))) {
+            quantize_q8k_kernel<<<(unsigned) (n_groups * nblocks), 256>>>(
+                (const float*) st.xbuf, (int8_t*) st.qbuf, (float*) st.abuf,
+                (int16_t*) st.bsumbuf, (int) cols, (int) nblocks);
+            if (type == 13) {
+                matvec_grouped_dp4a_kernel<13><<<grid, warps_per_block * 32>>>(
+                    (const uint8_t* const*) st.pbuf, (const int8_t*) st.qbuf,
+                    (const float*) st.abuf, (const int16_t*) st.bsumbuf, (float*) st.ybuf,
+                    (int) rows_per, (int) cols, rb, (int) total_rows, (int) nblocks, 1,
+                    (const int32_t*) st.xidxbuf);
+            } else {
+                matvec_grouped_dp4a_kernel<12><<<grid, warps_per_block * 32>>>(
+                    (const uint8_t* const*) st.pbuf, (const int8_t*) st.qbuf,
+                    (const float*) st.abuf, (const int16_t*) st.bsumbuf, (float*) st.ybuf,
+                    (int) rows_per, (int) cols, rb, (int) total_rows, (int) nblocks, 1,
+                    (const int32_t*) st.xidxbuf);
+            }
+            dp4a_done = cudaGetLastError() == cudaSuccess;
+        }
+    }
+    if (!dp4a_done) {
+        if (type == 23) {
+            matvec_grouped_kernel<23><<<grid, warps_per_block * 32>>>(
+                (const uint8_t* const*) st.pbuf, (const float*) st.xbuf, (float*) st.ybuf,
+                (int) rows_per, (int) cols, rb, (int) total_rows, (int) x_stride, 1,
+                (const int32_t*) st.xidxbuf);
+        } else if (type == 13) {
+            matvec_grouped_kernel<13><<<grid, warps_per_block * 32>>>(
+                (const uint8_t* const*) st.pbuf, (const float*) st.xbuf, (float*) st.ybuf,
+                (int) rows_per, (int) cols, rb, (int) total_rows, (int) x_stride, 1,
+                (const int32_t*) st.xidxbuf);
+        } else if (type == 12) {
+            matvec_grouped_kernel<12><<<grid, warps_per_block * 32>>>(
+                (const uint8_t* const*) st.pbuf, (const float*) st.xbuf, (float*) st.ybuf,
+                (int) rows_per, (int) cols, rb, (int) total_rows, (int) x_stride, 1,
+                (const int32_t*) st.xidxbuf);
+        } else {
+            return false;
+        }
     }
     if (cudaGetLastError() != cudaSuccess) return false;
     st.split_pending = true;
