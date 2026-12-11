@@ -316,23 +316,30 @@ __global__ void matvec_qk_kernel(const uint8_t* __restrict__ W,
         const uint8_t* scales = blk + 4;
         const uint8_t* qh = blk + 16;
         const uint8_t* ql = blk + (with_qh ? 48 : 16);
-        #pragma unroll
-        for (int it = 0; it < 8; ++it) {
-            // p = it*32+lane: segment/group/half are uniform per iteration.
-            const int seg = it;
-            const int grp = it >> 1;
-            const int half = it & 1;
+        {
+            // Chunked: lane owns 8 consecutive elems [lane*8, +8) of the block.
+            const int seg = lane >> 2;
+            const int grp = seg >> 1;
+            const int half = seg & 1;
             uint8_t sc, m;
             scale_min_k4_dev(seg, scales, sc, m);
             const float scv = d * (float)sc;
             const float mnv = min * (float)m;
-            const uint8_t byte = ql[grp * 32 + lane];
-            int qv = (byte >> (4 * half)) & 0xF;
-            if (with_qh) {
-                const int bit = (qh[lane] >> (2 * grp + half)) & 1;
-                qv += bit ? 16 : 0;
+            uint64_t packed;
+            __builtin_memcpy(&packed, ql + grp * 32 + (lane & 3) * 8, 8);
+            uint64_t qh64 = 0;
+            if (with_qh) __builtin_memcpy(&qh64, qh + (lane & 3) * 8, 8);
+            const float* xseg = xi + b * 256 + lane * 8;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const uint32_t byte = (uint32_t) (packed >> (8 * i)) & 0xFFu;
+                int qv = half ? (int) (byte >> 4) : (int) (byte & 0xF);
+                if (with_qh) {
+                    const int bit = (int) ((qh64 >> (8 * i)) >> (2 * grp + half)) & 1;
+                    qv += bit ? 16 : 0;
+                }
+                acc = fmaf(scv * (float) qv - mnv, __ldg(xseg + i), acc);
             }
-            acc = fmaf(scv * (float)qv - mnv, __ldg(xi + b * 256 + it * 32 + lane), acc);
         }
     }
     acc = warp_reduce_sum(acc);
@@ -379,14 +386,23 @@ __global__ void matvec_grouped_kernel(const uint8_t* const* __restrict__ ptrs,
             __builtin_memcpy(&sh, blk + 2, 2);
             const uint8_t* sl = blk + 4;
             const uint8_t* qs = blk + 8;
-            #pragma unroll
-            for (int it = 0; it < 8; ++it) {
-                const int sc6 = (int)(((sl[it / 2] >> (4 * (it % 2))) & 0xF) |
-                                      (((sh >> (2 * it)) & 0x3) << 4));
-                const float scale = d * (float)(sc6 - 32);
-                const uint8_t byte = qs[it * 16 + (lane & 15)];
-                const int nib = (lane < 16) ? (byte & 0xF) : (byte >> 4);
-                acc = fmaf(scale * iq_cv_dev(nib), __ldg(xi + b * 256 + it * 32 + lane), acc);
+            {
+                // Chunked: lane owns 8 consecutive elems of the 256-block.
+                const int g = lane >> 2;
+                const int within = (lane & 3) * 8;
+                const int sc6 = (int)(((sl[g / 2] >> (4 * (g % 2))) & 0xF) |
+                                      (((sh >> (2 * g)) & 0x3) << 4));
+                const float scale = d * (float) (sc6 - 32);
+                const bool hi = within >= 16;
+                uint64_t packed;
+                __builtin_memcpy(&packed, qs + g * 16 + (hi ? within - 16 : within), 8);
+                const float* xseg = xi + b * 256 + lane * 8;
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const uint32_t byte = (uint32_t) (packed >> (8 * i)) & 0xFFu;
+                    const int nib = hi ? (int) (byte >> 4) : (int) (byte & 0xF);
+                    acc = fmaf(scale * iq_cv_dev(nib), __ldg(xseg + i), acc);
+                }
             }
         }
     } else {
@@ -398,21 +414,29 @@ __global__ void matvec_grouped_kernel(const uint8_t* const* __restrict__ ptrs,
             const uint8_t* scales = blk + 4;
             const uint8_t* qh = blk + 16;
             const uint8_t* ql = blk + (KIND == 13 ? 48 : 16);
-            #pragma unroll
-            for (int it = 0; it < 8; ++it) {
-                const int grp = it >> 1;
-                const int half = it & 1;
+            {
+                const int seg = lane >> 2;
+                const int grp = seg >> 1;
+                const int half = seg & 1;
                 uint8_t sc, m;
-                scale_min_k4_dev(it, scales, sc, m);
-                const float scv = d * (float)sc;
-                const float mnv = min * (float)m;
-                const uint8_t byte = ql[grp * 32 + lane];
-                int qv = (byte >> (4 * half)) & 0xF;
-                if constexpr (KIND == 13) {
-                    const int bit = (qh[lane] >> (2 * grp + half)) & 1;
-                    qv += bit ? 16 : 0;
+                scale_min_k4_dev(seg, scales, sc, m);
+                const float scv = d * (float) sc;
+                const float mnv = min * (float) m;
+                uint64_t packed;
+                __builtin_memcpy(&packed, ql + grp * 32 + (lane & 3) * 8, 8);
+                uint64_t qh64 = 0;
+                if constexpr (KIND == 13) __builtin_memcpy(&qh64, qh + (lane & 3) * 8, 8);
+                const float* xseg = xi + b * 256 + lane * 8;
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const uint32_t byte = (uint32_t) (packed >> (8 * i)) & 0xFFu;
+                    int qv = half ? (int) (byte >> 4) : (int) (byte & 0xF);
+                    if constexpr (KIND == 13) {
+                        const int bit = (int) ((qh64 >> (8 * i)) >> (2 * grp + half)) & 1;
+                        qv += bit ? 16 : 0;
+                    }
+                    acc = fmaf(scv * (float) qv - mnv, __ldg(xseg + i), acc);
                 }
-                acc = fmaf(scv * (float)qv - mnv, __ldg(xi + b * 256 + it * 32 + lane), acc);
             }
         }
     }
