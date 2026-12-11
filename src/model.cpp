@@ -371,6 +371,49 @@ void hc_combine(float* R, const float* block_out, const float* inject, int64_t n
     }
 }
 
+// Batched hc_read: identical math to hc_read per row, but the down/up
+// projections run as single matvec_batch calls over the batch.
+void hc_read_batch(ModelImpl& st, const float* R, const float* w_norm, const TensorRef& down_inject,
+                   const TensorRef& up, int64_t n_embd, int64_t hc_dim, int64_t hc_lr,
+                   bool fused_inject, int64_t B, float* mixed, float* inject_out) {
+    const int64_t hc = hc_dim / n_embd;
+    const float eps = (float) st.eps;
+    const int64_t n_lo = fused_inject ? hc_lr + hc : hc_lr;
+    std::vector<float> xn((size_t) B * hc_dim), lo((size_t) B * n_lo), loin((size_t) B * hc_lr),
+        upbuf((size_t) B * hc_dim);
+    kernels::parallel_for_chunks(B * hc, B * hc_dim, [&](int64_t r0, int64_t r1) {
+        for (int64_t r = r0; r < r1; ++r) {
+            const int64_t b = r / hc, c = r - b * hc;
+            kernels::rms_norm(R + (size_t) b * hc_dim + c * n_embd, w_norm + c * n_embd,
+                              xn.data() + (size_t) b * hc_dim + c * n_embd, n_embd, eps);
+        }
+    });
+    kernels::matvec_batch(down_inject.data, down_inject.type, n_lo, down_inject.cols(), xn.data(), B,
+                          lo.data());
+    const float inv_hc = 1.0f / (float) hc;
+    for (int64_t b = 0; b < B; ++b) {
+        float* lo_b = lo.data() + (size_t) b * n_lo;
+        for (int64_t i = 0; i < n_lo; ++i) lo_b[i] *= inv_hc;
+        silu_inplace(lo_b, hc_lr);
+        std::memcpy(loin.data() + (size_t) b * hc_lr, lo_b, (size_t) hc_lr * sizeof(float));
+    }
+    kernels::matvec_batch(up.data, up.type, up.rows(), up.cols(), loin.data(), B, upbuf.data());
+    for (int64_t b = 0; b < B; ++b) {
+        float* mixed_b = mixed + (size_t) b * n_embd;
+        const float* xn_b = xn.data() + (size_t) b * hc_dim;
+        const float* up_b = upbuf.data() + (size_t) b * hc_dim;
+        for (int64_t i = 0; i < n_embd; ++i) {
+            float s = 0.0f;
+            for (int64_t c = 0; c < hc; ++c) s += xn_b[(size_t) c * n_embd + i] * sigmoidf(up_b[(size_t) c * n_embd + i]);
+            mixed_b[i] = s * inv_hc;
+        }
+        if (inject_out) {
+            const float* lo_b = lo.data() + (size_t) b * n_lo;
+            for (int64_t c = 0; c < hc; ++c) inject_out[(size_t) b * hc + c] = lo_b[(size_t) hc_lr + c];
+        }
+    }
+}
+
 // Rotate the first `rope_dim` columns of each head row in place (NEOX pairs),
 // via a packed copy because kernels::rope_apply has no stride parameter.
 void rope_heads(float* heads, int64_t n_head, int64_t head_dim, int64_t pos,
@@ -1421,10 +1464,8 @@ std::vector<uint32_t> step_batch(ModelImpl& st, const ModelConfig& cfg, const ui
             }
         }
 
-        for (int64_t b = 0; b < B; ++b)
-            hc_read(st, R.data() + (size_t) b * HCD, w.hc_attn_norm, w.hc_attn_down_inject,
-                    w.hc_attn_up, N, HCD, LR, true, mixed.data() + (size_t) b * N,
-                    inject.data() + (size_t) b * HC);
+        hc_read_batch(st, R.data(), w.hc_attn_norm, w.hc_attn_down_inject, w.hc_attn_up, N, HCD, LR,
+                      true, B, mixed.data(), inject.data());
 
         if (cfg.recurrent_layers[(size_t) l]) {
             qkvz_all.assign((size_t) B * (st.ssm_channels + st.ssm_val), 0.0f);
@@ -1609,10 +1650,8 @@ std::vector<uint32_t> step_batch(ModelImpl& st, const ModelConfig& cfg, const ui
             hc_combine(R.data() + (size_t) b * HCD, block_out.data() + (size_t) b * N,
                        inject.data() + (size_t) b * HC, N, HC);
 
-        for (int64_t b = 0; b < B; ++b)
-            hc_read(st, R.data() + (size_t) b * HCD, w.hc_ffn_norm, w.hc_ffn_down_inject,
-                    w.hc_ffn_up, N, HCD, LR, true, mixed.data() + (size_t) b * N,
-                    inject.data() + (size_t) b * HC);
+        hc_read_batch(st, R.data(), w.hc_ffn_norm, w.hc_ffn_down_inject, w.hc_ffn_up, N, HCD, LR,
+                      true, B, mixed.data(), inject.data());
 
         {
             std::memset(block_out.data(), 0, (size_t) B * N * sizeof(float));
@@ -1752,9 +1791,8 @@ std::vector<uint32_t> step_batch(ModelImpl& st, const ModelConfig& cfg, const ui
                        inject.data() + (size_t) b * HC, N, HC);
     }
 
-    for (int64_t b = 0; b < B; ++b)
-        hc_read(st, R.data() + (size_t) b * HCD, st.out_hc_norm, st.out_hc_down, st.out_hc_up, N,
-                HCD, LR, false, final_mixed_all.data() + (size_t) b * N, nullptr);
+    hc_read_batch(st, R.data(), st.out_hc_norm, st.out_hc_down, st.out_hc_up, N, HCD, LR, false, B,
+                  final_mixed_all.data(), nullptr);
     mvb(st.output, final_mixed_all.data(), logits_all.data());
     std::vector<uint32_t> preds((size_t) B);
     for (int64_t b = 0; b < B; ++b) {
