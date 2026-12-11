@@ -247,6 +247,13 @@ struct LayerW {
     std::vector<float> ple_conv_f;  // dequantized [hc_dim][4]
 };
 
+struct MtpW {
+    LayerW blk;  // blk.<trunk> full block (attention type)
+    TensorRef eh_proj, hc_head_down, hc_head_up;
+    const float *enorm = nullptr, *hnorm = nullptr, *hc_head_norm = nullptr;
+    bool present = false;
+};
+
 struct SsmRuntime {
     kernels::DeltaState delta;
     std::vector<float> conv_hist;  // [channels][kernel-1]
@@ -274,6 +281,8 @@ struct ModelImpl {
     int64_t idx_heads = 4, idx_dim = 128, idx_topk = 2048;
 
     std::vector<LayerW> layers;
+    MtpW mtp;
+    AttnRuntime mtp_attn;  // draft block KV/indexer state (Phase 4 MTP)
     TensorRef token_embd, ple_table, output, out_hc_down, out_hc_up;
     const float* out_hc_norm = nullptr;
 
@@ -628,6 +637,50 @@ void Model::load(const std::vector<std::string>& gguf_paths) {
             w.idx_k = T("indexer.k_proj.weight", {N, st.idx_dim});
             w.idx_q_norm = f32s(T("indexer.q_norm.weight", {st.idx_dim}));
             w.idx_k_norm = f32s(T("indexer.k_norm.weight", {st.idx_dim}));
+        }
+    }
+
+    // MTP/NextN draft block (blk.<trunk>, loaded when present; not run yet)
+    if (nextn > 0) {
+        const std::string p = "blk." + std::to_string(trunk) + ".";
+        if (st.tensors.find(p + "nextn.eh_proj.weight") != st.tensors.end()) {
+            auto TM = [&](const char* suf, std::vector<int64_t> dims) -> TensorRef {
+                TensorRef t = need(p + suf);
+                check(t, dims);
+                return t;
+            };
+            LayerW& w = st.mtp.blk;
+            w.hc_attn_norm = f32s(TM("hc_attn_norm.weight", {HCD}));
+            w.hc_ffn_norm = f32s(TM("hc_ffn_norm.weight", {HCD}));
+            w.hc_attn_down_inject = TM("hc_attn_down_inject.weight", {HCD, LR + cfg_.hc_count});
+            w.hc_ffn_down_inject = TM("hc_ffn_down_inject.weight", {HCD, LR + cfg_.hc_count});
+            w.hc_attn_up = TM("hc_attn_up.weight", {LR, HCD});
+            w.hc_ffn_up = TM("hc_ffn_up.weight", {LR, HCD});
+            w.ffn_gate_inp = TM("ffn_gate_inp.weight", {N, cfg_.expert_count});
+            w.ffn_gate_inp_shexp = f32s(TM("ffn_gate_inp_shexp.weight", {N}));
+            w.ffn_gate_shexp = TM("ffn_gate_shexp.weight", {N, cfg_.shared_expert_ffn});
+            w.ffn_up_shexp = TM("ffn_up_shexp.weight", {N, cfg_.shared_expert_ffn});
+            w.ffn_down_shexp = TM("ffn_down_shexp.weight", {cfg_.shared_expert_ffn, N});
+            w.ffn_gate_exps = TM("ffn_gate_exps.weight", {N, cfg_.expert_ffn, cfg_.expert_count});
+            w.ffn_up_exps = TM("ffn_up_exps.weight", {N, cfg_.expert_ffn, cfg_.expert_count});
+            w.ffn_down_exps = TM("ffn_down_exps.weight", {cfg_.expert_ffn, N, cfg_.expert_count});
+            w.attn_q = TM("attn_q.weight", {N, 2 * cfg_.head_count * HD});
+            w.attn_k = TM("attn_k.weight", {N, cfg_.head_count_kv * HD});
+            w.attn_v = TM("attn_v.weight", {N, cfg_.head_count_kv * HD});
+            w.attn_output = TM("attn_output.weight", {cfg_.head_count * HD, N});
+            w.attn_q_norm = f32s(TM("attn_q_norm.weight", {HD}));
+            w.attn_k_norm = f32s(TM("attn_k_norm.weight", {HD}));
+            w.idx_q = TM("indexer.q_proj.weight", {N, st.idx_heads * st.idx_dim});
+            w.idx_k = TM("indexer.k_proj.weight", {N, st.idx_dim});
+            w.idx_q_norm = f32s(TM("indexer.q_norm.weight", {st.idx_dim}));
+            w.idx_k_norm = f32s(TM("indexer.k_norm.weight", {st.idx_dim}));
+            st.mtp.eh_proj = TM("nextn.eh_proj.weight", {2 * N, N});
+            st.mtp.enorm = f32s(TM("nextn.enorm.weight", {N}));
+            st.mtp.hnorm = f32s(TM("nextn.hnorm.weight", {HCD}));
+            st.mtp.hc_head_down = TM("nextn.hc_head_down.weight", {HCD, LR});
+            st.mtp.hc_head_up = TM("nextn.hc_head_up.weight", {LR, HCD});
+            st.mtp.hc_head_norm = f32s(TM("nextn.hc_head_norm.weight", {HCD}));
+            st.mtp.present = true;
         }
     }
 
