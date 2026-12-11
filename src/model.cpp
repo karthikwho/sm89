@@ -1917,18 +1917,22 @@ void mtp_kv_append(ModelImpl& st, const ModelConfig& cfg, const float* R_in, uin
     for (int i = 0; i < 4; ++i) rope.sections[i] = cfg.rope_sections[i];
     rope.freq_base = cfg.rope_freq_base;
 
-    std::vector<float> emb((size_t) N), en((size_t) N), concat((size_t) 2 * N), hn_all((size_t) HCD);
+    std::vector<float> emb((size_t) N), en((size_t) N), concat_all((size_t) HC * 2 * N),
+        hn_all((size_t) HCD);
     std::vector<float> Rmtp((size_t) HCD), mixed((size_t) N), inject((size_t) HC);
     mtp_embed(st, emb_tok, emb.data(), N);
     kernels::rms_norm(emb.data(), mtp.enorm, en.data(), N, eps);
     // Hidden branch: ONE rms_norm over the full HC residual (Basalt
     // record_hidden: cols=HC*N), then per-stream fc_hidden via eh_proj.
+    // Streams batched into one matvec_batch (rows = HC streams).
     kernels::rms_norm(R_in, mtp.hnorm, hn_all.data(), HCD, eps);
     for (int64_t s = 0; s < HC; ++s) {
-        std::memcpy(concat.data(), en.data(), (size_t) N * sizeof(float));
-        std::memcpy(concat.data() + N, hn_all.data() + (size_t) s * N, (size_t) N * sizeof(float));
-        mv(mtp.eh_proj, concat.data(), Rmtp.data() + (size_t) s * N);
+        float* concat = concat_all.data() + (size_t) s * 2 * N;
+        std::memcpy(concat, en.data(), (size_t) N * sizeof(float));
+        std::memcpy(concat + N, hn_all.data() + (size_t) s * N, (size_t) N * sizeof(float));
     }
+    kernels::matvec_batch(mtp.eh_proj.data, mtp.eh_proj.type, mtp.eh_proj.rows(),
+                          mtp.eh_proj.cols(), concat_all.data(), HC, Rmtp.data());
     hc_read(st, Rmtp.data(), w.hc_attn_norm, w.hc_attn_down_inject, w.hc_attn_up, N, HCD, LR, true,
             mixed.data(), inject.data());
     // K/V append at cell (indexed overwrite)
@@ -2055,7 +2059,34 @@ uint32_t mtp_step(ModelImpl& st, const ModelConfig& cfg, const float* R_in, uint
     const double wsc = std::max(wsum, 6.103515625e-05);
     const int64_t rows_per = w.ffn_gate_exps.rows();
     const int64_t ffn = cfg.expert_ffn;
-    for (int64_t i = 0; i < kk; ++i) {
+    bool grouped_ok = false;
+    {
+        int32_t ids32[64];
+        for (int64_t i = 0; i < kk; ++i) ids32[i] = ids[i];
+        const uint64_t gstride = (uint64_t) rows_per * (uint64_t) row_bytes(w.ffn_gate_exps.type, N);
+        const uint64_t ustride = (uint64_t) rows_per * (uint64_t) row_bytes(w.ffn_up_exps.type, N);
+        const uint64_t dstride =
+            (uint64_t) w.ffn_down_exps.rows() * (uint64_t) row_bytes(w.ffn_down_exps.type, ffn);
+        grouped_ok =
+            kernels::experts_matvec(w.ffn_gate_exps.type, w.ffn_gate_exps.data, gstride, ids32, kk,
+                                    ffn, N, mixed2.data(), 0, st.egate_all.data()) &&
+            kernels::experts_matvec(w.ffn_up_exps.type, w.ffn_up_exps.data, ustride, ids32, kk, ffn,
+                                    N, mixed2.data(), 0, st.eup_all.data());
+        if (grouped_ok) {
+            kernels::silu_mul(st.egate_all.data(), st.eup_all.data(), kk * ffn);
+            grouped_ok = kernels::experts_matvec(w.ffn_down_exps.type, w.ffn_down_exps.data, dstride,
+                                                 ids32, kk, N, ffn, st.egate_all.data(), ffn,
+                                                 st.edown_all.data());
+        }
+        if (grouped_ok) {
+            for (int64_t i = 0; i < kk; ++i) {
+                const float wgt = (float) ((double) wts[i] / wsc);
+                const float* ed = st.edown_all.data() + (size_t) i * N;
+                for (int64_t j = 0; j < N; ++j) block_out[(size_t) j] += wgt * ed[j];
+            }
+        }
+    }
+    for (int64_t i = 0; !grouped_ok && i < kk; ++i) {
         const int e = ids[i];
         const float wgt = (float) ((double) wts[i] / wsc);
         const uint8_t* gbase = w.ffn_gate_exps.data + (size_t) e * (size_t) rows_per *

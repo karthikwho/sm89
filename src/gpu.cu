@@ -211,20 +211,23 @@ __device__ inline void scale_min_k4_dev(int j, const uint8_t* q, uint8_t& d, uin
     }
 }
 
-// y[row] = dot(W_row, x), Q4_K (with_qh=false) / Q5_K (with_qh=true).
+// y[b*rows+row] = dot(W_row, x_b), Q4_K (with_qh=false) / Q5_K (with_qh=true).
 __global__ void matvec_qk_kernel(const uint8_t* __restrict__ W,
                                  const float* __restrict__ x,
                                  float* __restrict__ y,
                                  int rows, int cols, int row_bytes,
-                                 int block_bytes, int with_qh) {
+                                 int block_bytes, int with_qh, int nbatch) {
     const int lane = threadIdx.x & 31;
     const int warp = (blockIdx.x * (blockDim.x >> 5)) + (threadIdx.x >> 5);
-    if (warp >= rows) return;
-    const uint8_t* row = W + (size_t)warp * row_bytes;
+    const int row = warp / nbatch;
+    const int bb = warp - row * nbatch;
+    if (row >= rows) return;
+    const float* xi = x + (size_t)bb * cols;
+    const uint8_t* wrow = W + (size_t)row * row_bytes;
     float acc = 0.0f;
     const int nb = cols >> 8;
     for (int b = 0; b < nb; ++b) {
-        const uint8_t* blk = row + (size_t)b * block_bytes;
+        const uint8_t* blk = wrow + (size_t)b * block_bytes;
         const float d = __half2float(*reinterpret_cast<const __half*>(blk));
         const float min = __half2float(*reinterpret_cast<const __half*>(blk + 2));
         const uint8_t* scales = blk + 4;
@@ -246,11 +249,11 @@ __global__ void matvec_qk_kernel(const uint8_t* __restrict__ W,
                 const int bit = (qh[lane] >> (2 * grp + half)) & 1;
                 qv += bit ? 16 : 0;
             }
-            acc = fmaf(scv * (float)qv - mnv, __ldg(x + b * 256 + it * 32 + lane), acc);
+            acc = fmaf(scv * (float)qv - mnv, __ldg(xi + b * 256 + it * 32 + lane), acc);
         }
     }
     acc = warp_reduce_sum(acc);
-    if (lane == 0) y[warp] = acc;
+    if (lane == 0) y[(size_t)bb * rows + row] = acc;
 }
 
 __device__ inline float iq_cv_dev(int nib) {
@@ -548,7 +551,7 @@ static bool matvec_gpu_impl(uint32_t type, const uint8_t* w, int64_t rows, int64
     if (!st.ok) return false;
     const int rb = row_bytes_for(type, cols);
     if (rb <= 0) return false;
-    if (nbatch > 1 && type != 8 && type != 14) return false;  // batch kernels: dense only
+    if (nbatch > 1 && type != 8 && type != 14 && type != 12 && type != 13) return false;
     using clk = std::chrono::steady_clock;
     const bool prof = prof_wanted();
     maybe_register_prof();
@@ -590,11 +593,11 @@ static bool matvec_gpu_impl(uint32_t type, const uint8_t* w, int64_t rows, int64
     } else if (type == 13) {
         matvec_qk_kernel<<<grid, warps_per_block * 32>>>(
             (const uint8_t*)dev_w, (const float*)st.xbuf, (float*)st.ybuf,
-            (int)rows, (int)cols, rb, 176, 1);
+            (int)rows, (int)cols, rb, 176, 1, (int)nbatch);
     } else if (type == 12) {
         matvec_qk_kernel<<<grid, warps_per_block * 32>>>(
             (const uint8_t*)dev_w, (const float*)st.xbuf, (float*)st.ybuf,
-            (int)rows, (int)cols, rb, 144, 0);
+            (int)rows, (int)cols, rb, 144, 0, (int)nbatch);
     } else {
         return false;
     }
