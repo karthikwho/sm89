@@ -42,6 +42,13 @@ bool sm89_gpu_pin_range(const uint8_t*, uint64_t, uint32_t) { return false; }
 bool sm89_gpu_kv_upload(int, int64_t, const uint8_t*, const uint8_t*, int64_t, int64_t, int64_t) {
     return false;
 }
+bool sm89_gpu_expert_resident(const uint8_t*, uint64_t, uint32_t) { return false; }
+bool sm89_gpu_experts_launch_resident(uint32_t, const uint8_t*, uint64_t, const int32_t*,
+                                      const int32_t*, int64_t, int64_t, int64_t, const float*,
+                                      int64_t) {
+    return false;
+}
+void sm89_gpu_experts_split_finish(float*, const int32_t*, int64_t, int64_t) {}
 bool sm89_gpu_attention(int, const float*, int64_t, int64_t, int64_t, int64_t, const int32_t*,
                         const int32_t*, int64_t, float*) {
     return false;
@@ -1319,6 +1326,13 @@ bool experts_matvec(uint32_t type, const uint8_t* base, uint64_t expert_stride_b
             return true;
     }
 
+    // Split/GPU-capable flat path (promotion off by default; see below).
+    if (!gpu_promote) {
+        return experts_matvec_flat(type, base, expert_stride_bytes, ids, n_exp,
+                                   x_stride_elems ? 1 : n_exp, rows_per, cols, x,
+                                   x_stride_elems, y);
+    }
+
     // CPU grouped path: one pool dispatch for all experts (vs one per
     // expert), with per-expert input preparation when x differs per expert.
     uint64_t per_block = 0;
@@ -1380,6 +1394,58 @@ bool experts_matvec_flat(uint32_t type, const uint8_t* base, uint64_t expert_str
                                          group_size, rows_per, cols, x,
                                          x_group_stride_elems, y, gpu_upload))
             return true;
+        // Split execution: resident entries on GPU (async), cold on CPU.
+        {
+            uint64_t per_block = 0;
+            const uint64_t bpb = block_bytes(type, &per_block);
+            const size_t rb = (size_t) bpb * (size_t) ((uint64_t) cols / per_block);
+            std::vector<int32_t> resident_entries, cold_entries;
+            for (int64_t i = 0; i < n_exp; ++i) {
+                const uint8_t* slice = base + (size_t) ids[i] * (size_t) expert_stride_bytes;
+                if (sm89_gpu_expert_resident(slice, (uint64_t) rows_per * rb, type))
+                    resident_entries.push_back((int32_t) i);
+                else
+                    cold_entries.push_back((int32_t) i);
+            }
+            if (!resident_entries.empty() && !cold_entries.empty()) {
+                std::vector<int32_t> sub_ids(resident_entries.size()), sub_xidx(resident_entries.size());
+                for (size_t k = 0; k < resident_entries.size(); ++k) {
+                    sub_ids[k] = ids[resident_entries[k]];
+                    sub_xidx[k] = x_group_stride_elems == 0
+                                      ? 0
+                                      : (int32_t) (resident_entries[k] / group_size);
+                }
+                if (sm89_gpu_experts_launch_resident(type, base, expert_stride_bytes, sub_ids.data(),
+                                                     sub_xidx.data(), (int64_t) resident_entries.size(),
+                                                     rows_per, cols, x, x_group_stride_elems)) {
+                    const int64_t n_groups = x_group_stride_elems == 0
+                                                 ? 1
+                                                 : (n_exp + group_size - 1) / group_size;
+                    std::vector<PreparedInput> preps((size_t) n_groups);
+                    for (int64_t g = 0; g < n_groups; ++g)
+                        prepare_input(type, x + (size_t) g * (size_t) x_group_stride_elems, cols,
+                                      preps[(size_t) g]);
+                    const int64_t cold_work = (int64_t) cold_entries.size() * rows_per;
+                    parallel_for(cold_work, cold_work * cols, [&](int64_t r0, int64_t r1) {
+                        for (int64_t r = r0; r < r1; ++r) {
+                            const int64_t ci = r / rows_per;
+                            const int64_t entry = cold_entries[(size_t) ci];
+                            const int64_t lr = r - ci * rows_per;
+                            const int64_t g = x_group_stride_elems == 0 ? 0 : entry / group_size;
+                            const float* xi = x + (size_t) g * (size_t) x_group_stride_elems;
+                            const uint8_t* row =
+                                base + (size_t) ids[entry] * (size_t) expert_stride_bytes +
+                                (size_t) lr * rb;
+                            y[(size_t) entry * rows_per + (size_t) lr] =
+                                dot_row_prepared(type, row, xi, cols, preps[(size_t) g]);
+                        }
+                    });
+                    sm89_gpu_experts_split_finish(y, resident_entries.data(),
+                                                  (int64_t) resident_entries.size(), rows_per);
+                    return true;
+                }
+            }
+        }
     }
     uint64_t per_block = 0;
     const uint64_t bytes_per_block = block_bytes(type, &per_block);

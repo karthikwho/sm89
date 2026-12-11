@@ -755,6 +755,50 @@ void Model::load(const std::vector<std::string>& gguf_paths) {
         }
     }
 
+    // Optional: pin profile-hot trunk experts in VRAM (split execution).
+    // SM89_PIN_EXPERTS=N pins the first N (layer,expert) pairs of a Basalt
+    // expert profile (SM89_EXPERT_PROFILE path, default the daily profile).
+    if (const char* pe = std::getenv("SM89_PIN_EXPERTS")) {
+        const int64_t npin = std::atoll(pe);
+        if (npin > 0) {
+            const char* prof_env = std::getenv("SM89_EXPERT_PROFILE");
+            const std::string prof_path =
+                prof_env ? prof_env
+                         : std::string(std::getenv("HOME") ? std::getenv("HOME") : "") +
+                               "/engines/basalt-ada/models/qwen4-coding.prof";
+            if (FILE* pf = std::fopen(prof_path.c_str(), "rb")) {
+                uint32_t hdr[5] = {};
+                int64_t pinned = 0;
+                if (std::fread(hdr, 4, 5, pf) == 5) {
+                    const int64_t n_ranked = hdr[4];
+                    const int64_t want = std::min(npin, n_ranked);
+                    for (int64_t i = 0; i < want; ++i) {
+                        uint16_t pair[2];
+                        if (std::fread(pair, 2, 2, pf) != 2) break;
+                        const int64_t lay = pair[0], exp = pair[1];
+                        if (lay < 0 || lay >= trunk || exp < 0 || exp >= cfg_.expert_count) continue;
+                        LayerW& w = st.layers[(size_t) lay];
+                        auto pin_slice = [&](const TensorRef& t, int64_t cols) {
+                            const uint64_t stride =
+                                (uint64_t) t.rows() * (uint64_t) row_bytes(t.type, cols);
+                            sm89_gpu_pin_range(t.data + (size_t) exp * (size_t) stride, stride, t.type);
+                        };
+                        pin_slice(w.ffn_gate_exps, N);
+                        pin_slice(w.ffn_up_exps, N);
+                        pin_slice(w.ffn_down_exps, cfg_.expert_ffn);
+                        ++pinned;
+                    }
+                }
+                std::fclose(pf);
+                std::fprintf(stderr, "model: pinned %lld profile experts (%.2f GiB budget)\n",
+                             (long long) pinned, (double) pinned * 1900544.0 / 1073741824.0);
+            } else {
+                std::fprintf(stderr, "model: SM89_PIN_EXPERTS set but profile %s unreadable\n",
+                             prof_path.c_str());
+            }
+        }
+    }
+
     // globals
     st.token_embd = need("token_embd.weight");
     st.output = need("output.weight");

@@ -53,6 +53,19 @@ bool sm89_gpu_experts_matvec_flat(uint32_t type, const uint8_t* base,
                                   int64_t cols, const float* x, int64_t x_group_stride,
                                   float* y, bool upload_misses);
 
+// Split-expert execution: peek residency of one expert slice.
+bool sm89_gpu_expert_resident(const uint8_t* slice, uint64_t bytes, uint32_t type);
+
+// Launch the grouped kernel for a resident subset of entries (async: no
+// copy-out/sync yet). x_idx[i] is entry i's x-group index. Only one split
+// may be pending at a time. Finish copies results into y at entry offsets.
+bool sm89_gpu_experts_launch_resident(uint32_t type, const uint8_t* base,
+                                      uint64_t expert_stride_bytes, const int32_t* ids,
+                                      const int32_t* x_idx, int64_t n_sub, int64_t rows_per,
+                                      int64_t cols, const float* x, int64_t x_stride);
+void sm89_gpu_experts_split_finish(float* y, const int32_t* entries, int64_t n_sub,
+                                   int64_t rows_per);
+
 // Pin a weight range in VRAM permanently (never evicted; dense-cache path).
 // Used for the blk.40 MTP expert slices so draft steps never touch CPU.
 bool sm89_gpu_pin_range(const uint8_t* host, uint64_t bytes, uint32_t type);
