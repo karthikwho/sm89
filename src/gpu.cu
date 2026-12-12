@@ -847,10 +847,21 @@ GpuState& state() {
     return st;
 }
 
+// A captured graph embeds raw buffer pointers; reallocating any
+// staging buffer could free memory a graph still references. Destroy
+// all graphs (warmup restarts) whenever a buffer grows.
+static void invalidate_graphs(GpuState& st) {
+    if (st.graphs.empty()) return;
+    for (auto& kv : st.graphs) cudaGraphExecDestroy(kv.second);
+    st.graphs.clear();
+    st.graph_warm.clear();
+}
+
 bool ensure_buffer(void** buf, size_t* cap, size_t need) {
     if (*cap >= need) return true;
     void* nb = nullptr;
     if (cudaMalloc(&nb, need) != cudaSuccess) return false;
+    invalidate_graphs(state());
     if (*buf) cudaFree(*buf);
     *buf = nb;
     *cap = need;
@@ -861,6 +872,7 @@ bool ensure_pinned(void** buf, size_t* cap, size_t need) {
     if (*cap >= need) return true;
     void* nb = nullptr;
     if (cudaHostAlloc(&nb, need, cudaHostAllocDefault) != cudaSuccess) return false;
+    invalidate_graphs(state());
     if (*buf) cudaFreeHost(*buf);
     *buf = nb;
     *cap = need;

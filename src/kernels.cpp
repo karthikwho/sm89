@@ -1419,6 +1419,14 @@ bool experts_mmq(uint32_t tg, const uint8_t* bg, uint64_t sg, uint32_t tu,
         return !(e && e[0] == '0');
     }();
     if (!mmq_on || !gpu_on) return false;
+    // Large batches only: at verify sizes (B<=9, <=72 entries) the MMQ
+    // tile launches + per-group gathers cost seconds per round
+    // (measured 1.6-5.1s vs ~0.4s flat path); prefill B>=32 engages.
+    static const int64_t mmq_min_entries = [] {
+        const char* e = std::getenv("SM89_MMQ_MIN_ENTRIES");
+        return e ? (int64_t) std::atoll(e) : (int64_t) 256;
+    }();
+    if (n_entries < mmq_min_entries) return false;
     return sm89_gpu_mmq_experts(tg, bg, sg, tu, bu, su, td, bd, sd, ids, n_entries,
                                 group_size, ffn, N, x, y_down);
 }
