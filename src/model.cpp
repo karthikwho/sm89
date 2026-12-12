@@ -2661,16 +2661,22 @@ uint32_t mtp_step(ModelImpl& st, const ModelConfig& cfg, const float* R_in, uint
         const uint64_t ustride = (uint64_t) rows_per * (uint64_t) row_bytes(w.ffn_up_exps.type, N);
         const uint64_t dstride =
             (uint64_t) w.ffn_down_exps.rows() * (uint64_t) row_bytes(w.ffn_down_exps.type, ffn);
-        grouped_ok =
-            kernels::experts_matvec(w.ffn_gate_exps.type, w.ffn_gate_exps.data, gstride, ids32, kk,
-                                    ffn, N, mixed2.data(), 0, st.egate_all.data()) &&
-            kernels::experts_matvec(w.ffn_up_exps.type, w.ffn_up_exps.data, ustride, ids32, kk, ffn,
-                                    N, mixed2.data(), 0, st.eup_all.data());
-        if (grouped_ok) {
-            kernels::silu_mul(st.egate_all.data(), st.eup_all.data(), kk * ffn);
-            grouped_ok = kernels::experts_matvec(w.ffn_down_exps.type, w.ffn_down_exps.data, dstride,
-                                                 ids32, kk, N, ffn, st.egate_all.data(), ffn,
-                                                 st.edown_all.data());
+        grouped_ok = kernels::experts_chain(w.ffn_gate_exps.type, w.ffn_gate_exps.data, gstride,
+                                            w.ffn_up_exps.type, w.ffn_up_exps.data, ustride,
+                                            w.ffn_down_exps.type, w.ffn_down_exps.data, dstride,
+                                            ids32, kk, ffn, N, mixed2.data(), st.edown_all.data());
+        if (!grouped_ok) {
+            grouped_ok =
+                kernels::experts_matvec(w.ffn_gate_exps.type, w.ffn_gate_exps.data, gstride, ids32, kk,
+                                        ffn, N, mixed2.data(), 0, st.egate_all.data()) &&
+                kernels::experts_matvec(w.ffn_up_exps.type, w.ffn_up_exps.data, ustride, ids32, kk, ffn,
+                                        N, mixed2.data(), 0, st.eup_all.data());
+            if (grouped_ok) {
+                kernels::silu_mul(st.egate_all.data(), st.eup_all.data(), kk * ffn);
+                grouped_ok = kernels::experts_matvec(w.ffn_down_exps.type, w.ffn_down_exps.data, dstride,
+                                                     ids32, kk, N, ffn, st.egate_all.data(), ffn,
+                                                     st.edown_all.data());
+            }
         }
         if (grouped_ok) {
             for (int64_t i = 0; i < kk; ++i) {
@@ -2744,7 +2750,7 @@ double mtp_draft_acc_bin(float p) {
 // own residual. Keeps draft j iff cumprod acc >= th. Returns kept count.
 int64_t mtp_draft_chain(ModelImpl& st, const ModelConfig& cfg, const float* R_anchor,
                         uint32_t anchor_next_tok, int64_t cell0, int64_t max_drafts, double th,
-                        uint32_t* drafts) {
+                        uint32_t* drafts, bool want_prob) {
     if (!st.mtp_pinned) {
         st.mtp_pinned = true;  // one-shot per process; failures fall back to CPU experts
         const LayerW& w = st.mtp.blk;
@@ -2764,9 +2770,12 @@ int64_t mtp_draft_chain(ModelImpl& st, const ModelConfig& cfg, const float* R_an
     for (int64_t j = 0; j < max_drafts; ++j) {
         const uint32_t emb_tok = (j == 0) ? anchor_next_tok : drafts[j - 1];
         float prob = 0.0f;
-        uint32_t d = mtp_step(st, cfg, Rcur.data(), emb_tok, cell0 + j, Rnext.data(), &prob);
-        cum *= mtp_draft_acc_bin(prob);
-        if (cum < th) break;
+        uint32_t d = mtp_step(st, cfg, Rcur.data(), emb_tok, cell0 + j, Rnext.data(),
+                              want_prob ? &prob : nullptr);
+        if (want_prob) {
+            cum *= mtp_draft_acc_bin(prob);
+            if (cum < th) break;
+        }
         drafts[kept++] = d;
         Rcur = Rnext;
     }
@@ -2831,7 +2840,12 @@ std::vector<uint32_t> Model::generate(const std::vector<uint32_t>& prompt, int m
         const char* e = std::getenv("SM89_MTP_DRAFT");
         return e ? (int64_t) std::atoll(e) : 0;
     }();
-    const bool mtp_on = mtp_d > 0 && st.mtp.present && !vision;  // MTP drafting: text-only v1
+    static const bool mtp_ctrl = [] {
+        const char* e = std::getenv("SM89_MTP_CONTROLLER");
+        return e && e[0] == '1';
+    }();
+    const int64_t mtp_cap = mtp_d > 0 ? mtp_d : (mtp_ctrl ? 8 : 0);
+    const bool mtp_on = mtp_cap > 0 && st.mtp.present && !vision;  // MTP drafting: text-only v1
     std::vector<float> mtp_R_anchor;
     bool have_mtp_anchor = false;
     {
@@ -2891,16 +2905,70 @@ std::vector<uint32_t> Model::generate(const std::vector<uint32_t>& prompt, int m
         int64_t p = st.pos;  // next position to feed
         const int64_t HCD = cfg_.hc_count * cfg_.hidden;
         bool stop = false;
+        // Cost-model controller (Basalt src/spec pattern): EMA acceptance
+        // per draft position (prior 0.86) + EMA round-ms per k (priors:
+        // Basalt dense ratios scaled to our ~45ms/token, plus a draft
+        // allowance; both adapt online). Chooses k maximizing expected
+        // tokens/ms, requiring >5% gain over k=0.
+        double ctrl_acc[8];
+        for (int i = 0; i < 8; ++i) ctrl_acc[i] = 0.86;
+        static const double ctrl_ratio[9] = {1.0, 1.05, 1.3, 1.45, 1.85, 2.2, 2.6, 3.0, 3.3};
+        double ctrl_ms[9];
+        for (int k = 0; k < 9; ++k) ctrl_ms[k] = 54.0 * ctrl_ratio[k] + 12.0 * k;
         while ((int64_t) out.size() < max_new && !stop) {
             uint32_t drafts_buf[16];
             static const double mtp_th = [] {
                 const char* e = std::getenv("SM89_MTP_TH");
                 return e ? std::atof(e) : 0.35;
             }();
-            const int64_t kept = mtp_draft_chain(st, cfg_, mtp_R_anchor.data(), cur, p - 1, mtp_d,
-                                                 mtp_th, drafts_buf);
             const int64_t remaining = (int64_t) max_new - (int64_t) out.size();
-            int64_t d = std::min<int64_t>({kept, mtp_d, remaining - 1});
+            int64_t kchoose = 0;
+            if (mtp_ctrl) {
+                const int64_t kc = std::min<int64_t>({mtp_cap, (int64_t) 8, remaining - 1});
+                double best_rate = 1.0 / ctrl_ms[0];
+                double run = 1.0, exp_tok = 1.0;
+                for (int64_t k = 1; k <= kc; ++k) {
+                    run *= ctrl_acc[k - 1];
+                    exp_tok += run;
+                    const double rate = exp_tok / ctrl_ms[k];
+                    if (rate > best_rate) {
+                        best_rate = rate;
+                        kchoose = k;
+                    }
+                }
+                if (kchoose > 0 && best_rate < (1.0 / ctrl_ms[0]) * 1.05) kchoose = 0;
+            }
+            const auto round_t0 = std::chrono::steady_clock::now();
+            if (mtp_ctrl && kchoose == 0) {
+                // Plain sequential step (step_batch B=1 is slower than
+                // step_token; the controller's k=0 must cost seq price).
+                const uint32_t nxt = step_token(st, cfg_, cur);
+                mtp_kv_append(st, cfg_, st.R.data(), nxt, p);
+                mtp_R_anchor = st.R;
+                out.push_back(nxt);
+                if (on_token) on_token(nxt);
+                stop = nxt == cfg_.eos_id;
+                cur = nxt;
+                ++p;
+                const double rms = std::chrono::duration<double, std::milli>(
+                                       std::chrono::steady_clock::now() - round_t0)
+                                       .count();
+                ctrl_ms[0] += 0.15 * (rms - ctrl_ms[0]);
+                if (std::getenv("SM89_SPEC_DEBUG"))
+                    std::fprintf(stderr, "ctrl k=0 acc=0 round=%.1fms ms_k=%.1f acc0=%.2f\n", rms,
+                                 ctrl_ms[0], ctrl_acc[0]);
+                continue;
+            }
+            const int64_t kept =
+                mtp_ctrl ? mtp_draft_chain(st, cfg_, mtp_R_anchor.data(), cur, p - 1, kchoose, 0.0,
+                                           drafts_buf, false)
+                         : mtp_draft_chain(st, cfg_, mtp_R_anchor.data(), cur, p - 1, mtp_cap, mtp_th,
+                                           drafts_buf, true);
+            const double draft_ms = std::chrono::duration<double, std::milli>(
+                                        std::chrono::steady_clock::now() - round_t0)
+                                        .count();
+            const auto verify_t0 = std::chrono::steady_clock::now();
+            int64_t d = std::min<int64_t>({kept, mtp_cap, remaining - 1});
             if (d < 0) d = 0;
             StateSnapshot snap = save_snapshot(st, false);
             std::vector<uint32_t> inputs;
@@ -2909,6 +2977,9 @@ std::vector<uint32_t> Model::generate(const std::vector<uint32_t>& prompt, int m
             std::vector<float> R_all;
             std::vector<uint32_t> preds =
                 step_batch(st, cfg_, inputs.data(), (int64_t) inputs.size(), &snap, &R_all);
+            const double verify_ms = std::chrono::duration<double, std::milli>(
+                                         std::chrono::steady_clock::now() - verify_t0)
+                                         .count();
             int64_t accepted = 0;
             while (accepted < d && preds[(size_t) accepted] == drafts_buf[(size_t) accepted]) ++accepted;
             const uint32_t bonus = preds[(size_t) accepted];
@@ -2918,7 +2989,8 @@ std::vector<uint32_t> Model::generate(const std::vector<uint32_t>& prompt, int m
                 for (int64_t i2 = 0; i2 < kept; ++i2) std::fprintf(stderr, "%u,", drafts_buf[(size_t) i2]);
                 std::fprintf(stderr, " preds=");
                 for (uint32_t t : preds) std::fprintf(stderr, "%u,", t);
-                std::fprintf(stderr, " accepted=%lld bonus=%u\n", (long long) accepted, bonus);
+                std::fprintf(stderr, " accepted=%lld bonus=%u draft=%.1fms verify=%.1fms\n",
+                             (long long) accepted, bonus, draft_ms, verify_ms);
             }
             if (accepted < d) restore_to_position(st, snap, accepted + 1);
             // MTP KV catch-up for fed cells p..p+accepted-1 (chain cells
@@ -2935,6 +3007,24 @@ std::vector<uint32_t> Model::generate(const std::vector<uint32_t>& prompt, int m
             }
             mtp_R_anchor.assign(R_all.begin() + (size_t) accepted * HCD,
                                 R_all.begin() + (size_t) (accepted + 1) * HCD);
+            if (mtp_ctrl) {
+                const double rms = std::chrono::duration<double, std::milli>(
+                                       std::chrono::steady_clock::now() - round_t0)
+                                       .count();
+                ctrl_ms[kchoose] += 0.15 * (rms - ctrl_ms[kchoose]);
+                const int64_t seen = std::min(kchoose, accepted + 1);
+                for (int64_t i = 0; i < seen; ++i) {
+                    const double hit = i < accepted ? 1.0 : 0.0;
+                    ctrl_acc[i] += 0.05 * (hit - ctrl_acc[i]);
+                }
+                if (accepted == kchoose && kchoose > 0 && kchoose < 8)
+                    for (int64_t i = kchoose; i < 8; ++i)
+                        ctrl_acc[i] += 0.05 * (ctrl_acc[kchoose - 1] - ctrl_acc[i]);
+                if (std::getenv("SM89_SPEC_DEBUG"))
+                    std::fprintf(stderr, "ctrl k=%lld acc=%lld round=%.1fms ms_k=%.1f acc0=%.2f\n",
+                                 (long long) kchoose, (long long) accepted, rms,
+                                 ctrl_ms[kchoose], ctrl_acc[0]);
+            }
             p += accepted + 1;
             cur = bonus;
         }

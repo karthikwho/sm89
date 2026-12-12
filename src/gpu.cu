@@ -1043,7 +1043,7 @@ static bool matvec_gpu_impl(uint32_t type, const uint8_t* w, int64_t rows, int64
         } else {
         static const bool lmhead_fast = [] {
             const char* e = std::getenv("SM89_LMHEAD_FAST");
-            return e && e[0] == '1';
+            return !(e && e[0] == '0');  // default on (Tier-A rechecked)
         }();
         if (lmhead_fast && nbatch == 1 && rows >= 4096) {
             matvec_q6_k_fast_kernel<<<grid, warps_per_block * 32>>>(
