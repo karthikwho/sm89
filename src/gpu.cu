@@ -351,6 +351,11 @@ __global__ void matvec_q6k_dp4a_kernel(const uint8_t* __restrict__ W,
     if (lane == 0) y[row] = acc;
 }
 
+__device__ const float k_iq_cv[16] = {-127.0f, -104.0f, -83.0f, -65.0f,
+                                      -49.0f,  -35.0f,  -22.0f,  -10.0f,
+                                      1.0f,    13.0f,   25.0f,   38.0f,
+                                      53.0f,   69.0f,   89.0f,   113.0f};
+
 // y[row] = dot(W_row, x), IQ4_XS packed weights, float activations.
 __global__ void matvec_iq4_xs_kernel(const uint8_t* __restrict__ W,
                                      const float* __restrict__ x,
@@ -359,6 +364,9 @@ __global__ void matvec_iq4_xs_kernel(const uint8_t* __restrict__ W,
     const int lane = threadIdx.x & 31;
     const int warp = (blockIdx.x * (blockDim.x >> 5)) + (threadIdx.x >> 5);
     if (warp >= rows) return;
+    __shared__ float cvtab[16];
+    if (threadIdx.x < 16) cvtab[threadIdx.x] = k_iq_cv[threadIdx.x];
+    __syncthreads();
     const uint8_t* row = W + (size_t)warp * row_bytes;
     float acc = 0.0f;
     const int nb = cols >> 8;
@@ -376,17 +384,7 @@ __global__ void matvec_iq4_xs_kernel(const uint8_t* __restrict__ W,
             const float scale = d * (float)(sc6 - 32);
             const uint8_t byte = qs[g * 16 + (lane & 15)];
             const int nib = (lane < 16) ? (byte & 0xF) : (byte >> 4);
-            float cv;
-            switch (nib) {
-                case 0: cv = -127.0f; break; case 1: cv = -104.0f; break;
-                case 2: cv = -83.0f; break;  case 3: cv = -65.0f; break;
-                case 4: cv = -49.0f; break;  case 5: cv = -35.0f; break;
-                case 6: cv = -22.0f; break;  case 7: cv = -10.0f; break;
-                case 8: cv = 1.0f; break;    case 9: cv = 13.0f; break;
-                case 10: cv = 25.0f; break;  case 11: cv = 38.0f; break;
-                case 12: cv = 53.0f; break;  case 13: cv = 69.0f; break;
-                case 14: cv = 89.0f; break;  default: cv = 113.0f; break;
-            }
+            const float cv = cvtab[nib];
             acc = fmaf(scale * cv, __ldg(x + b * 256 + it * 32 + lane), acc);
         }
     }
@@ -626,6 +624,9 @@ __global__ void matvec_grouped_kernel(const uint8_t* const* __restrict__ ptrs,
     float acc = 0.0f;
     const int nb = cols >> 8;
     if constexpr (KIND == 23) {
+        __shared__ float cvtab[16];
+        if (threadIdx.x < 16) cvtab[threadIdx.x] = k_iq_cv[threadIdx.x];
+        __syncthreads();
         for (int b = 0; b < nb; ++b) {
             const uint8_t* blk = Wrow + (size_t)b * 136;
             const float d = __half2float(*reinterpret_cast<const __half*>(blk));
@@ -648,7 +649,7 @@ __global__ void matvec_grouped_kernel(const uint8_t* const* __restrict__ ptrs,
                 for (int i = 0; i < 8; ++i) {
                     const uint32_t byte = (uint32_t) (packed >> (8 * i)) & 0xFFu;
                     const int nib = hi ? (int) (byte >> 4) : (int) (byte & 0xF);
-                    acc = fmaf(scale * iq_cv_dev(nib), __ldg(xseg + i), acc);
+                    acc = fmaf(scale * cvtab[nib], __ldg(xseg + i), acc);
                 }
             }
         }
