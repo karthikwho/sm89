@@ -788,6 +788,10 @@ struct GpuState {
     void* mmq_iota = nullptr; size_t mmq_iotacap = 0;  // identity dst map (device)
     void* mmq_guout = nullptr; size_t mmq_guoutcap = 0;  // gate+up products
     void* mmq_dout = nullptr;  size_t mmq_doutcap = 0;   // down products
+    // Pinned staging ring for MMQ group gathers (2 slots, event-guarded).
+    void* mmq_pin[2] = {nullptr, nullptr};
+    size_t mmq_pincap[2] = {0, 0};
+    cudaEvent_t mmq_pinev[2] = {nullptr, nullptr};
     void* ch_g = nullptr;   size_t ch_gcap = 0;  // expert-chain gate acts
     void* ch_u = nullptr;   size_t ch_ucap = 0;  // expert-chain up acts
     // hc_read chain device buffers.
@@ -2571,17 +2575,63 @@ bool sm89_gpu_mmq_experts(uint32_t tg, const uint8_t* bg, uint64_t sg,
     float* gu_out = (float*) st.mmq_guout;
     float* d_out = (float*) st.mmq_dout;
     const int64_t GMAX = 16;
+    // Pinned staging ring for group gathers: pageable async copies stage
+    // through a driver bounce buffer at a few GB/s; staging the whole
+    // group host->pinned (RAM speed) + one bulk async H2D overlaps far
+    // better. Two slots rotated; per-slot event guards reuse.
+    int mmq_rot = 0;
+    auto stage_group = [&](uint8_t* dev_dst, size_t stride, size_t total_bytes,
+                           auto&& fill_one) -> bool {
+        const int slot = (mmq_rot++) & 1;
+        if (st.mmq_pincap[slot] < total_bytes) {
+            GPU_CHECK(cudaStreamSynchronize(S));
+            void* nb = nullptr;
+            if (cudaHostAlloc(&nb, total_bytes, cudaHostAllocDefault) != cudaSuccess) {
+                (void) cudaGetLastError();
+                return false;
+            }
+            if (st.mmq_pin[slot]) cudaFreeHost(st.mmq_pin[slot]);
+            st.mmq_pin[slot] = nb;
+            st.mmq_pincap[slot] = total_bytes;
+            if (st.mmq_pinev[slot]) {
+                cudaEventDestroy(st.mmq_pinev[slot]);
+                st.mmq_pinev[slot] = nullptr;
+            }
+        }
+        if (st.mmq_pinev[slot]) cudaEventSynchronize(st.mmq_pinev[slot]);
+        uint8_t* pin = (uint8_t*) st.mmq_pin[slot];
+        fill_one(pin, stride);
+        if (cudaMemcpyAsync(dev_dst, pin, total_bytes, cudaMemcpyHostToDevice, S) !=
+            cudaSuccess)
+            return false;
+        if (st.mmq_pinev[slot] == nullptr)
+            cudaEventCreateWithFlags(&st.mmq_pinev[slot], cudaEventDisableTiming);
+        cudaEventRecord(st.mmq_pinev[slot], S);
+        return true;
+    };
     // Pass 1: gather gate+up (+down, unused yet) per group; gate/up products.
     for (int64_t g0 = 0; g0 < nd; g0 += GMAX) {
         const int64_t gn = std::min(GMAX, nd - g0);
-        for (int64_t q = 0; q < gn; ++q) {
-            const int32_t e = distinct[(size_t) (g0 + q)];
-            GPU_CHECK(cudaMemcpyAsync(gu_buf + (size_t) q * gu_slot,
-                                      bg + (size_t) e * (size_t) sg, gate_bytes,
-                                      cudaMemcpyHostToDevice, S));
-            GPU_CHECK(cudaMemcpyAsync(gu_buf + (size_t) q * gu_slot + gate_bytes,
-                                      bu + (size_t) e * (size_t) su, up_bytes,
-                                      cudaMemcpyHostToDevice, S));
+        const bool staged = stage_group(
+            gu_buf, gu_slot, (size_t) gn * gu_slot, [&](uint8_t* pin, size_t stride) {
+                for (int64_t q = 0; q < gn; ++q) {
+                    const int32_t e = distinct[(size_t) (g0 + q)];
+                    std::memcpy(pin + (size_t) q * stride, bg + (size_t) e * (size_t) sg,
+                                gate_bytes);
+                    std::memcpy(pin + (size_t) q * stride + gate_bytes,
+                                bu + (size_t) e * (size_t) su, up_bytes);
+                }
+            });
+        if (!staged) {
+            for (int64_t q = 0; q < gn; ++q) {
+                const int32_t e = distinct[(size_t) (g0 + q)];
+                GPU_CHECK(cudaMemcpyAsync(gu_buf + (size_t) q * gu_slot,
+                                          bg + (size_t) e * (size_t) sg, gate_bytes,
+                                          cudaMemcpyHostToDevice, S));
+                GPU_CHECK(cudaMemcpyAsync(gu_buf + (size_t) q * gu_slot + gate_bytes,
+                                          bu + (size_t) e * (size_t) su, up_bytes,
+                                          cudaMemcpyHostToDevice, S));
+            }
         }
         if (cudaGetLastError() != cudaSuccess) return false;
         if (bounds[(size_t) (g0 + gn)] <= bounds[(size_t) g0]) continue;
@@ -2615,11 +2665,21 @@ bool sm89_gpu_mmq_experts(uint32_t tg, const uint8_t* bg, uint64_t sg,
     for (int64_t g0 = 0; g0 < nd; g0 += GMAX) {
         const int64_t gn = std::min(GMAX, nd - g0);
         if (bounds[(size_t) (g0 + gn)] <= bounds[(size_t) g0]) continue;
-        for (int64_t q = 0; q < gn; ++q) {
-            const int32_t e = distinct[(size_t) (g0 + q)];
-            GPU_CHECK(cudaMemcpyAsync(d_buf + (size_t) q * d_slot,
-                                      bd + (size_t) e * (size_t) sd,
-                                      down_bytes, cudaMemcpyHostToDevice, S));
+        const bool staged_d = stage_group(
+            d_buf, d_slot, (size_t) gn * d_slot, [&](uint8_t* pin, size_t stride) {
+                for (int64_t q = 0; q < gn; ++q) {
+                    const int32_t e = distinct[(size_t) (g0 + q)];
+                    std::memcpy(pin + (size_t) q * stride, bd + (size_t) e * (size_t) sd,
+                                down_bytes);
+                }
+            });
+        if (!staged_d) {
+            for (int64_t q = 0; q < gn; ++q) {
+                const int32_t e = distinct[(size_t) (g0 + q)];
+                GPU_CHECK(cudaMemcpyAsync(d_buf + (size_t) q * d_slot,
+                                          bd + (size_t) e * (size_t) sd,
+                                          down_bytes, cudaMemcpyHostToDevice, S));
+            }
         }
         if (cudaGetLastError() != cudaSuccess) return false;
         basalt::prefill::mmq::Product pd;
