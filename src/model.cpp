@@ -2232,13 +2232,17 @@ std::vector<uint32_t> step_batch(ModelImpl& st, const ModelConfig& cfg, const ui
             bool layer_gpu = false;
             bool gpu_batch = false;
             bool gpu_failed = false;
+            // SSM prep feeds the batched-delta buffers, so prep-on also
+            // enables the batched form for verify windows (B>=2).
+            const bool prep_batch = ssm_prep_wanted() && B >= 2;
             if (gpu_ssm_wanted() && !delta_batch_off() &&
-                (pos_snaps ? (delta_batch_optin() || delta_verify_wanted()) : (B >= 16))) {
+                (pos_snaps ? (delta_batch_optin() || delta_verify_wanted() || prep_batch)
+                           : (B >= 16))) {
                 const size_t elems =
                     (size_t) st.ssm_v * (size_t) st.ssm_state * (size_t) st.ssm_state;
                 const float* seedp = sr.delta.s.empty() ? nullptr : sr.delta.s.data();
                 if (sm89_gpu_ssm_seed((int) l + 128, seedp, (int64_t) elems)) {
-                    gpu_batch = delta_batch_optin() || B >= 16;
+                    gpu_batch = delta_batch_optin() || B >= 16 || prep_batch;
                     layer_gpu = gpu_batch || (pos_snaps && delta_verify_wanted());
                 }
             }
@@ -2253,12 +2257,15 @@ std::vector<uint32_t> step_batch(ModelImpl& st, const ModelConfig& cfg, const ui
                 gall_all.assign((size_t) B * st.ssm_v, 0.0f);
                 gate_all.assign((size_t) B * st.ssm_v, 0.0f);
             }
-            // Fused GPU SSM prep (prefill only; verify keeps the CPU
-            // loop so commit-by-replay stays bitwise-identical). Fills
-            // qexp/kexp/v + beta/gate; on delta_batch failure the CPU
-            // fallback below replays from these buffers.
+            // Fused GPU SSM prep (prefill + verify; verify numerics
+            // already diverge from sequential via quantized KV, and
+            // partial-accept replay recomputes conv on CPU from the
+            // retained qkv - ulp-class difference accepted). Fills
+            // qexp/kexp/v + beta/gate (+ retain copies for replay);
+            // on delta_batch failure the CPU fallback below replays
+            // from these buffers.
             bool prep_done = false;
-            if (gpu_batch && !pos_snaps && ssm_prep_wanted() &&
+            if (gpu_batch && ssm_prep_wanted() &&
                 use_conv.size() == (size_t) st.ssm_channels * 3) {
                 if (sm89_gpu_ssm_prep(qkvz_all.data(), B, st.ssm_channels,
                                       st.ssm_channels + st.ssm_val, w.ssm_conv,
@@ -2274,6 +2281,12 @@ std::vector<uint32_t> step_batch(ModelImpl& st, const ModelConfig& cfg, const ui
                             gate_all[(size_t) b * st.ssm_v + h] = gl;
                             gall_all[(size_t) b * st.ssm_v + h] = std::exp(gl);
                         }
+                    }
+                    if (pos_snaps) {
+                        std::memcpy(pos_snaps->retain_beta[(size_t) l].data(), beta_all.data(),
+                                    (size_t) B * st.ssm_v * sizeof(float));
+                        std::memcpy(pos_snaps->retain_gate[(size_t) l].data(), gate_all.data(),
+                                    (size_t) B * st.ssm_v * sizeof(float));
                     }
                     prep_done = true;
                 }
@@ -2895,6 +2908,12 @@ std::vector<uint32_t> step_batch(ModelImpl& st, const ModelConfig& cfg, const ui
         st.pos = pos0 + B;
     }
     // pos_snaps: commit_replay appends kept tokens + advances pos.
+    if (pos_snaps) {
+        // Adaptive tiers advance from batched rows too: step_token-only
+        // triggering stalls promotion during long MTP stretches.
+        st.pin_tokens += B;
+        maybe_adapt_pin(st, cfg);
+    }
     bsw(0);
     if (batch_timing && (++bcalls % 16) == 0) {
         std::fprintf(stderr,
