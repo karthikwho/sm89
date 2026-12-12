@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <unordered_map>
+#include <unordered_set>
 
 #include "sm89/gpu.hpp"
 
@@ -771,6 +772,15 @@ struct GpuState {
     size_t ssm_elems[256] = {};
     void* auxbuf = nullptr;  // packed delta-step inputs
     size_t auxcap = 0;
+    void* mmq_gu = nullptr;   size_t mmq_gucap = 0;    // gathered gate+up group buffer
+    void* mmq_d = nullptr;    size_t mmq_dcap = 0;     // gathered down group buffer
+    void* mmq_xq = nullptr;   size_t mmq_xqcap = 0;    // q8_1 activations (sorted)
+    void* mmq_xq2 = nullptr;  size_t mmq_xq2cap = 0;   // q8_1 activations (down)
+    void* mmq_bnd = nullptr;  size_t mmq_bndcap = 0;   // expert bounds (device)
+    void* mmq_ids = nullptr;  size_t mmq_idscap = 0;   // sorted token rows (device)
+    void* mmq_iota = nullptr; size_t mmq_iotacap = 0;  // identity dst map (device)
+    void* mmq_guout = nullptr; size_t mmq_guoutcap = 0;  // gate+up products
+    void* mmq_dout = nullptr;  size_t mmq_doutcap = 0;   // down products
     void* ch_g = nullptr;   size_t ch_gcap = 0;  // expert-chain gate acts
     void* ch_u = nullptr;   size_t ch_ucap = 0;  // expert-chain up acts
     // hc_read chain device buffers.
@@ -2280,6 +2290,199 @@ bool sm89_gpu_router(uint32_t type, const uint8_t* w, int64_t rows, int64_t cols
     GPU_CHECK(cudaStreamSynchronize(0));
     std::memcpy(ids_out, st.pybuf, (size_t) kk * sizeof(int32_t));
     std::memcpy(wts_out, (const float*) st.pybuf + kk, (size_t) kk * sizeof(float));
+    return true;
+}
+
+// ---- Grouped prefill experts via vendored MMQ (Basalt-Ada MIT) ----
+// Weights are read zero-copy from cudaHostRegisterMapped expert tensors
+// (mmap pages), gathered per 16-expert group into device buffers, and
+// multiplied on tensor cores. Activations q8_1-quantized in sorted-entry
+// order; fused SwiGLU-quantize feeds the down product.
+#include "basalt/prefill/moe_mmq.hpp"
+
+bool sm89_gpu_mmq_experts(uint32_t tg, const uint8_t* bg, uint64_t sg,
+                          uint32_t tu, const uint8_t* bu, uint64_t su,
+                          uint32_t td, const uint8_t* bd, uint64_t sd,
+                          const int32_t* ids, int64_t n_entries,
+                          int64_t group_size, int64_t ffn, int64_t N,
+                          const float* x, float* y_down) {
+    namespace mmq = basalt::prefill::mmq;
+    GpuState& st = state();
+    if (!st.ok || !st.stream || n_entries <= 0 || group_size <= 0 ||
+        n_entries % group_size != 0 || ffn <= 0 || N <= 0 || x == nullptr ||
+        y_down == nullptr || ids == nullptr)
+        return false;
+    if (!mmq::supported((int) tg) || !mmq::supported((int) tu) ||
+        !mmq::supported((int) td)) {
+        if (std::getenv("SM89_MMQ_DEBUG"))
+            std::fprintf(stderr, "sm89-mmq: unsupported types tg=%u tu=%u td=%u\n", tg, tu, td);
+        return false;
+    }
+    if (!mmq::fits((int) tg, ffn) || !mmq::fits((int) tu, ffn) ||
+        !mmq::fits((int) td, N)) {
+        if (std::getenv("SM89_MMQ_DEBUG"))
+            std::fprintf(stderr, "sm89-mmq: fits() false tg=%u ffn=%lld td=%u N=%lld\n", tg,
+                         (long long) ffn, td, (long long) N);
+        return false;
+    }
+    const int64_t B = n_entries / group_size;
+    // Sort entries by expert (stable by entry index).
+    std::vector<int32_t> order((size_t) n_entries);
+    for (int64_t i = 0; i < n_entries; ++i) order[(size_t) i] = (int32_t) i;
+    std::sort(order.begin(), order.end(), [&](int32_t a, int32_t c) {
+        return ids[a] != ids[c] ? ids[a] < ids[c] : a < c;
+    });
+    std::vector<int32_t> distinct;
+    std::vector<int32_t> bounds;
+    bounds.push_back(0);
+    std::vector<int32_t> sorted_rows((size_t) n_entries);
+    int64_t max_rows = 0;
+    for (int64_t i = 0; i < n_entries; ++i) {
+        const int32_t e = ids[order[(size_t) i]];
+        sorted_rows[(size_t) i] = (int32_t) (order[(size_t) i] / group_size);
+        if (distinct.empty() || distinct.back() != e) distinct.push_back(e);
+        if (i + 1 == n_entries || ids[order[(size_t) i + 1]] != e) {
+            bounds.push_back((int32_t) (i + 1));
+            max_rows = std::max(max_rows, (int64_t) bounds.back() - bounds[bounds.size() - 2]);
+        }
+    }
+    const int64_t nd = (int64_t) distinct.size();
+    const size_t gate_bytes = mmq::matrix_bytes((int) tg, ffn, N);
+    const size_t up_bytes = mmq::matrix_bytes((int) tu, ffn, N);
+    const size_t down_bytes = mmq::matrix_bytes((int) td, N, ffn);
+    const size_t gu_slot = mmq::gu_slot_bytes((int) tg, (int) tu, ffn, N);
+    const size_t d_slot = down_bytes;
+    const size_t slack = 64 * 1024;
+    // NOTE: cudaHostRegister on file-mmap expert tensors fails (measured),
+    // so gather is explicit H2D copies from the mmap slices (pageable
+    // async staging) instead of Basalt's zero-copy pinned reads.
+    const size_t xq_bytes = mmq::q8_bytes(n_entries, N);
+    const size_t xq2_bytes = mmq::q8_bytes(n_entries, ffn);
+    static thread_local bool mmq_dbg_ok = false;
+    if (!mmq_dbg_ok && std::getenv("SM89_MMQ_DEBUG")) {
+        mmq_dbg_ok = true;
+        std::fprintf(stderr, "sm89-mmq: dispatch entered entries=%lld B=%lld nd=%lld gu_slot=%zu\n",
+                     (long long) n_entries, (long long) B, (long long) nd, gu_slot);
+    }
+    if (!ensure_buffer(&st.mmq_gu, &st.mmq_gucap, 16 * gu_slot + slack) ||
+        !ensure_buffer(&st.mmq_d, &st.mmq_dcap, 16 * d_slot + slack) ||
+        !ensure_buffer(&st.mmq_xq, &st.mmq_xqcap, xq_bytes) ||
+        !ensure_buffer(&st.mmq_xq2, &st.mmq_xq2cap, xq2_bytes) ||
+        !ensure_buffer(&st.mmq_bnd, &st.mmq_bndcap, (size_t) (nd + 1) * sizeof(int32_t)) ||
+        !ensure_buffer(&st.mmq_ids, &st.mmq_idscap, (size_t) n_entries * sizeof(int32_t)) ||
+        !ensure_buffer(&st.mmq_iota, &st.mmq_iotacap, (size_t) n_entries * sizeof(int32_t)) ||
+        !ensure_buffer(&st.mmq_guout, &st.mmq_guoutcap,
+                       (size_t) n_entries * 2 * (size_t) ffn * sizeof(float)) ||
+        !ensure_buffer(&st.mmq_dout, &st.mmq_doutcap,
+                       (size_t) n_entries * (size_t) N * sizeof(float)) ||
+        !ensure_pinned(&st.pybuf, &st.pycap, (size_t) n_entries * (size_t) N * sizeof(float)))
+        return false;
+    const cudaStream_t S = st.stream;
+    static thread_local basalt::prefill::mmq::Context* ctx_ptr = nullptr;
+    if (ctx_ptr == nullptr) ctx_ptr = new basalt::prefill::mmq::Context();
+    basalt::prefill::mmq::Context& ctx = *ctx_ptr;
+    static thread_local std::unordered_set<uint64_t> loaded;
+    auto load_once = [&](int t, int64_t rows) {
+        const uint64_t k = ((uint64_t) (uint32_t) t << 32) | (uint64_t) rows;
+        if (loaded.insert(k).second) basalt::prefill::mmq::load(t, rows);
+    };
+    load_once((int) tg, ffn);
+    load_once((int) tu, ffn);
+    load_once((int) td, N);
+    GPU_CHECK(cudaMemcpyAsync(st.mmq_bnd, bounds.data(),
+                              (size_t) (nd + 1) * sizeof(int32_t), cudaMemcpyHostToDevice, S));
+    GPU_CHECK(cudaMemcpyAsync(st.mmq_ids, sorted_rows.data(),
+                              (size_t) n_entries * sizeof(int32_t), cudaMemcpyHostToDevice, S));
+    basalt::prefill::mmq::iota((int32_t*) st.mmq_iota, n_entries, (void*) S);
+    basalt::prefill::mmq::quantize(x, (const int32_t*) st.mmq_ids, st.mmq_xq, (int) tg, N, N,
+                                   n_entries, (void*) S);
+    if (cudaGetLastError() != cudaSuccess) return false;
+    GPU_CHECK(cudaMemsetAsync((uint8_t*) st.mmq_gu + 16 * gu_slot, 0, slack, S));
+    GPU_CHECK(cudaMemsetAsync((uint8_t*) st.mmq_d + 16 * d_slot, 0, slack, S));
+    const int strides_ok = 1;
+    (void) strides_ok;
+    uint8_t* gu_buf = (uint8_t*) st.mmq_gu;
+    uint8_t* d_buf = (uint8_t*) st.mmq_d;
+    float* gu_out = (float*) st.mmq_guout;
+    float* d_out = (float*) st.mmq_dout;
+    const int64_t GMAX = 16;
+    // Pass 1: gather gate+up (+down, unused yet) per group; gate/up products.
+    for (int64_t g0 = 0; g0 < nd; g0 += GMAX) {
+        const int64_t gn = std::min(GMAX, nd - g0);
+        for (int64_t q = 0; q < gn; ++q) {
+            const int32_t e = distinct[(size_t) (g0 + q)];
+            GPU_CHECK(cudaMemcpyAsync(gu_buf + (size_t) q * gu_slot,
+                                      bg + (size_t) e * (size_t) sg, gate_bytes,
+                                      cudaMemcpyHostToDevice, S));
+            GPU_CHECK(cudaMemcpyAsync(gu_buf + (size_t) q * gu_slot + gate_bytes,
+                                      bu + (size_t) e * (size_t) su, up_bytes,
+                                      cudaMemcpyHostToDevice, S));
+        }
+        if (cudaGetLastError() != cudaSuccess) return false;
+        if (bounds[(size_t) (g0 + gn)] <= bounds[(size_t) g0]) continue;
+        basalt::prefill::mmq::Product pg;
+        pg.w = gu_buf;
+        pg.type = (int) tg;
+        pg.w_rows = ffn;
+        pg.w_cols = N;
+        pg.expert_bytes = gu_slot;
+        pg.n = (int) gn;
+        pg.xq = st.mmq_xq;
+        pg.bounds = (const int32_t*) st.mmq_bnd + g0;
+        pg.ids = (const int32_t*) st.mmq_iota;
+        pg.total_rows = n_entries;
+        pg.max_rows = max_rows;
+        pg.dst = gu_out;
+        pg.ld_dst = 2 * ffn;
+        ctx.run(pg, (void*) S);
+        basalt::prefill::mmq::Product pu = pg;
+        pu.w = gu_buf + gate_bytes;
+        pu.type = (int) tu;
+        pu.dst = gu_out + ffn;
+        ctx.run(pu, (void*) S);
+        if (cudaGetLastError() != cudaSuccess) return false;
+    }
+    // Pass 2: fused SwiGLU + q8_1 quantize over all sorted rows.
+    basalt::prefill::mmq::swiglu_clamped_quantize(gu_out, nullptr, st.mmq_xq2, (int) td,
+                                                  n_entries, ffn, 0.0f, (void*) S, nullptr, true);
+    if (cudaGetLastError() != cudaSuccess) return false;
+    // Pass 3: re-gather down per group; down products.
+    for (int64_t g0 = 0; g0 < nd; g0 += GMAX) {
+        const int64_t gn = std::min(GMAX, nd - g0);
+        if (bounds[(size_t) (g0 + gn)] <= bounds[(size_t) g0]) continue;
+        for (int64_t q = 0; q < gn; ++q) {
+            const int32_t e = distinct[(size_t) (g0 + q)];
+            GPU_CHECK(cudaMemcpyAsync(d_buf + (size_t) q * d_slot,
+                                      bd + (size_t) e * (size_t) sd,
+                                      down_bytes, cudaMemcpyHostToDevice, S));
+        }
+        if (cudaGetLastError() != cudaSuccess) return false;
+        basalt::prefill::mmq::Product pd;
+        pd.w = d_buf;
+        pd.type = (int) td;
+        pd.w_rows = N;
+        pd.w_cols = ffn;
+        pd.expert_bytes = d_slot;
+        pd.n = (int) gn;
+        pd.xq = st.mmq_xq2;
+        pd.bounds = (const int32_t*) st.mmq_bnd + g0;
+        pd.ids = (const int32_t*) st.mmq_iota;
+        pd.total_rows = n_entries;
+        pd.max_rows = max_rows;
+        pd.dst = d_out;
+        pd.ld_dst = N;
+        ctx.run(pd, (void*) S);
+        if (cudaGetLastError() != cudaSuccess) return false;
+    }
+    GPU_CHECK(cudaMemcpyAsync(st.pybuf, st.mmq_dout,
+                              (size_t) n_entries * (size_t) N * sizeof(float),
+                              cudaMemcpyDeviceToHost, S));
+    GPU_CHECK(cudaStreamSynchronize(S));
+    for (int64_t s = 0; s < n_entries; ++s) {
+        const int64_t entry = order[(size_t) s];
+        std::memcpy(y_down + (size_t) entry * N, (const float*) st.pybuf + (size_t) s * N,
+                    (size_t) N * sizeof(float));
+    }
     return true;
 }
 

@@ -45,6 +45,15 @@ bool experts_matvec(uint32_t type, const uint8_t* base, uint64_t expert_stride_b
                     const int32_t* ids, int64_t n_exp, int64_t rows_per, int64_t cols,
                     const float* x, int64_t x_stride_elems, float* y);
 
+// Grouped prefill experts via vendored MMQ tensor-core GEMM
+// (SM89_MMQ_PREFILL=1; see src/mmq/). Same entry/output layout as
+// experts_chain_batch. Returns false to fall back.
+bool experts_mmq(uint32_t tg, const uint8_t* bg, uint64_t sg, uint32_t tu,
+                 const uint8_t* bu, uint64_t su, uint32_t td, const uint8_t* bd,
+                 uint64_t sd, const int32_t* ids, int64_t n_entries,
+                 int64_t group_size, int64_t ffn, int64_t N, const float* x,
+                 float* y_down);
+
 // Fused expert chain for sequential decode (SM89_GPU_EXPERTS_CHAIN=1):
 // gate+up grouped matvecs over shared x, device silu_mul, down grouped
 // matvec over the gated activations, one host sync total. y_down layout

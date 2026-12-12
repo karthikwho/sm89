@@ -61,7 +61,7 @@ $(GPU_BUILD)/mmq_%.o: src/mmq/%.cu $(wildcard src/mmq/*.cuh) $(wildcard src/mmq/
 
 $(GPU_BUILD)/gpu.o: src/gpu.cu $(wildcard include/sm89/*.hpp)
 	@mkdir -p $(GPU_BUILD)
-	$(NVCC) -O3 -std=c++20 --generate-code=arch=$(CUDA_ARCH),code=[sm_89] -Iinclude -c $< -o $@
+	$(NVCC) -O3 -std=c++20 --generate-code=arch=$(CUDA_ARCH),code=[sm_89] -Iinclude -Isrc/mmq -c $< -o $@
 
 $(GPU_BUILD)/main.o: src/main.cpp $(wildcard include/sm89/*.hpp)
 	@mkdir -p $(GPU_BUILD)

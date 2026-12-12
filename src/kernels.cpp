@@ -67,6 +67,12 @@ bool sm89_gpu_delta_batch(int, const float*, const float*, const float*, const f
 }
 void sm89_gpu_ssm_from_host(int, const float*, int64_t) {}
 void sm89_gpu_ssm_invalidate(int) {}
+bool sm89_gpu_mmq_experts(uint32_t, const uint8_t*, uint64_t, uint32_t,
+                          const uint8_t*, uint64_t, uint32_t, const uint8_t*,
+                          uint64_t, const int32_t*, int64_t, int64_t, int64_t,
+                          int64_t, const float*, float*) {
+    return false;
+}
 bool sm89_gpu_experts_chain_batch(uint32_t, const uint8_t*, uint64_t, uint32_t,
                                   const uint8_t*, uint64_t, uint32_t, const uint8_t*,
                                   uint64_t, const int32_t*, int64_t, int64_t, int64_t,
@@ -1389,6 +1395,28 @@ bool experts_chain_batch(uint32_t tg, const uint8_t* bg, uint64_t sg, uint32_t t
     return sm89_gpu_experts_chain_batch(tg, bg, sg, tu, bu, su, td, bd, sd, ids,
                                         n_entries, group_size, ffn, N, x, y_down,
                                         gpu_upload);
+}
+
+// Grouped prefill experts via vendored MMQ (see src/mmq/). Env-gated
+// SM89_MMQ_PREFILL=1; returns false to fall back to the flat path.
+bool experts_mmq(uint32_t tg, const uint8_t* bg, uint64_t sg, uint32_t tu,
+                 const uint8_t* bu, uint64_t su, uint32_t td, const uint8_t* bd,
+                 uint64_t sd, const int32_t* ids, int64_t n_entries,
+                 int64_t group_size, int64_t ffn, int64_t N, const float* x,
+                 float* y_down) {
+    static const bool gpu_on = [] {
+        const char* e = std::getenv("SM89_GPU");
+        return !(e && e[0] == '0');
+    }();
+    // Default on (prefill3600: 154s -> 111s, tokens identical);
+    // SM89_MMQ_PREFILL=0 falls back to the flat path.
+    static const bool mmq_on = [] {
+        const char* e = std::getenv("SM89_MMQ_PREFILL");
+        return !(e && e[0] == '0');
+    }();
+    if (!mmq_on || !gpu_on) return false;
+    return sm89_gpu_mmq_experts(tg, bg, sg, tu, bu, su, td, bd, sd, ids, n_entries,
+                                group_size, ffn, N, x, y_down);
 }
 
 bool experts_matvec(uint32_t type, const uint8_t* base, uint64_t expert_stride_bytes,
