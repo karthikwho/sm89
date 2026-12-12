@@ -1874,6 +1874,18 @@ void restore_to_position(ModelImpl& st, const StateSnapshot& base, int64_t accep
 std::vector<uint32_t> step_batch(ModelImpl& st, const ModelConfig& cfg, const uint32_t* tokens,
                                  int64_t B, StateSnapshot* pos_snaps = nullptr,
                                  std::vector<float>* R_all_out = nullptr) {
+    // step_batch's CPU delta/conv state must be authoritative at entry:
+    // step_token with GPU SSM leaves host delta stale (device copy leads).
+    // One device->host sync per batch call (~62MiB, ~3ms) when GPU SSM
+    // state exists; no-op before first GPU delta use (host is authority).
+    if (gpu_ssm_wanted()) {
+        const size_t elems = (size_t) st.ssm_v * (size_t) st.ssm_state * (size_t) st.ssm_state;
+        for (size_t i = 0; i < st.ssm.size(); ++i) {
+            auto& d = st.ssm[i].delta.s;
+            if (d.empty()) d.assign(elems, 0.0f);
+            sm89_gpu_ssm_to_host((int) i, d.data(), (int64_t) d.size());
+        }
+    }
     const int64_t N = cfg.hidden, HC = cfg.hc_count, HCD = HC * N, LR = cfg.hc_low_rank;
     const int64_t HD = cfg.head_dim, NH = cfg.head_count, NKV = cfg.head_count_kv;
     const int64_t kk = cfg.expert_used;
