@@ -285,6 +285,18 @@ static bool float_acts_on() {
     return yes;
 }
 
+// GPU delta in step_batch verify (scratch device state per SSM layer).
+// Measured SLOWER than CPU batched delta (39.1s vs 32.9s wall, spec512
+// MTP): per-(row,layer) pack+sync overhead x270 calls/round beats the
+// kernel saving. Opt-in only (SM89_GPU_DELTA_VERIFY=1).
+static bool delta_verify_wanted() {
+    static const bool yes = [] {
+        const char* e = std::getenv("SM89_GPU_DELTA_VERIFY");
+        return e && e[0] == '1';
+    }();
+    return yes;
+}
+
 static bool gpu_hc_wanted() {
     // Default ON (token-identical vs CPU hc_read on spec148/512 benches);
     // SM89_GPU_HC=0 disables.
@@ -1880,11 +1892,13 @@ void commit_replay(ModelImpl& st, const ModelConfig& cfg, StateSnapshot& snap,
         if (!cfg.recurrent_layers[li]) continue;
         auto& sr = st.ssm[li];
         const LayerW& w = st.layers[li];
-        if (full) {
-            if (li < snap.scratch_delta.size() && !snap.scratch_delta[li].empty())
-                sr.delta.s = snap.scratch_delta[li];
-            if (li < snap.scratch_conv.size() && !snap.scratch_conv[li].empty())
-                sr.conv_hist = snap.scratch_conv[li];
+        const bool layer_full = full && li < snap.scratch_delta.size() &&
+                                !snap.scratch_delta[li].empty() &&
+                                li < snap.scratch_conv.size() &&
+                                !snap.scratch_conv[li].empty();
+        if (layer_full) {
+            sr.delta.s = snap.scratch_delta[li];
+            sr.conv_hist = snap.scratch_conv[li];
         } else if (li < snap.retain_qkv.size() && !snap.retain_qkv[li].empty()) {
             for (int64_t b = 0; b < n_keep; ++b) {
                 const float* qkv = snap.retain_qkv[li].data() + (size_t) b * st.ssm_channels;
@@ -2122,6 +2136,17 @@ std::vector<uint32_t> step_batch(ModelImpl& st, const ModelConfig& cfg, const ui
             }
             kernels::DeltaState& use_delta = pos_snaps ? scratch_delta : sr.delta;
             std::vector<float>& use_conv = pos_snaps ? scratch_conv : sr.conv_hist;
+            // GPU-delta verify: scratch slots [128,256) seeded from the
+            // (entry-synced) host state; commit finals via to_host.
+            bool layer_gpu = false;
+            bool gpu_failed = false;
+            if (pos_snaps && gpu_ssm_wanted() && delta_verify_wanted()) {
+                const size_t elems =
+                    (size_t) st.ssm_v * (size_t) st.ssm_state * (size_t) st.ssm_state;
+                layer_gpu = sm89_gpu_ssm_seed((int) l + 128,
+                                              sr.delta.s.empty() ? nullptr : sr.delta.s.data(),
+                                              (int64_t) elems);
+            }
             const int64_t qk = st.ssm_state * st.ssm_k;
             const float qscale = 1.0f / std::sqrt((float) st.ssm_state);
             for (int64_t b = 0; b < B; ++b) {
@@ -2155,9 +2180,31 @@ std::vector<uint32_t> step_batch(ModelImpl& st, const ModelConfig& cfg, const ui
                                     (size_t) b * st.ssm_v,
                                 st.gate_log.data(), (size_t) st.ssm_v * sizeof(float));
                 }
-                kernels::gated_delta_step(use_delta, st.qexp.data(), st.kexp.data(), v, st.beta.data(),
-                                          st.gate_log.data(), st.o4096.data(), st.ssm_v, st.ssm_state,
-                                          st.ssm_state);
+                bool used_gpu = false;
+                if (layer_gpu && !gpu_failed) {
+                    thread_local std::vector<float> gv;
+                    gv.assign((size_t) st.ssm_v, 0.0f);
+                    for (int64_t h = 0; h < st.ssm_v; ++h)
+                        gv[(size_t) h] = std::exp(st.gate_log[(size_t) h]);
+                    used_gpu = sm89_gpu_delta_step((int) l + 128, nullptr, st.qexp.data(),
+                                                   st.kexp.data(), v, st.beta.data(), gv.data(),
+                                                   st.o4096.data(), st.ssm_v, st.ssm_state,
+                                                   st.ssm_state);
+                    if (!used_gpu) {
+                        // Resync CPU scratch from device scratch, then
+                        // continue this and remaining rows on CPU.
+                        gpu_failed = true;
+                        if (use_delta.s.empty())
+                            use_delta.s.assign((size_t) st.ssm_v * st.ssm_state * st.ssm_state,
+                                               0.0f);
+                        sm89_gpu_ssm_to_host((int) l + 128, use_delta.s.data(),
+                                             (int64_t) use_delta.s.size());
+                    }
+                }
+                if (!used_gpu)
+                    kernels::gated_delta_step(use_delta, st.qexp.data(), st.kexp.data(), v, st.beta.data(),
+                                              st.gate_log.data(), st.o4096.data(), st.ssm_v, st.ssm_state,
+                                              st.ssm_state);
                 float* yb = y_all.data() + (size_t) b * st.ssm_val;
                 for (int64_t h = 0; h < st.ssm_v; ++h) {
                     kernels::rms_norm(st.o4096.data() + h * st.ssm_state, w.ssm_norm,
@@ -2169,7 +2216,13 @@ std::vector<uint32_t> step_batch(ModelImpl& st, const ModelConfig& cfg, const ui
                 }
             }
             if (pos_snaps) {
-                pos_snaps->scratch_delta[(size_t) l] = std::move(scratch_delta.s);
+                if (layer_gpu && !gpu_failed) {
+                    auto& sd = pos_snaps->scratch_delta[(size_t) l];
+                    sd.assign((size_t) st.ssm_v * st.ssm_state * st.ssm_state, 0.0f);
+                    sm89_gpu_ssm_to_host((int) l + 128, sd.data(), (int64_t) sd.size());
+                } else {
+                    pos_snaps->scratch_delta[(size_t) l] = std::move(scratch_delta.s);
+                }
                 pos_snaps->scratch_conv[(size_t) l] = std::move(scratch_conv);
             }
             mvb(w.ssm_out, y_all.data(), block_out.data());

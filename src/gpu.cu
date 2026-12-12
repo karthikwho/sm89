@@ -762,8 +762,8 @@ struct GpuState {
     bool split_pending = false;
     int64_t split_nsub = 0, split_rows = 0;
     // GPU-resident SSM delta state per layer (SM89_GPU_SSM).
-    void* ssm_dev[128] = {};
-    size_t ssm_elems[128] = {};
+    void* ssm_dev[256] = {};  // [0,128) real state, [128,256) verify scratch
+    size_t ssm_elems[256] = {};
     void* auxbuf = nullptr;  // packed delta-step inputs
     size_t auxcap = 0;
     void* ch_g = nullptr;   size_t ch_gcap = 0;  // expert-chain gate acts
@@ -1225,7 +1225,7 @@ bool sm89_gpu_delta_step(int layer, const float* host_state_init, const float* q
                          const float* g, float* out, int64_t heads,
                          int64_t head_dim, int64_t state_dim) {
     GpuState& st = state();
-    if (!st.ok || layer < 0 || layer >= 128 || heads <= 0 || head_dim <= 0 ||
+    if (!st.ok || layer < 0 || layer >= 256 || heads <= 0 || head_dim <= 0 ||
         head_dim > 128 || state_dim <= 0 || q == nullptr || k == nullptr ||
         v == nullptr || beta == nullptr || g == nullptr || out == nullptr)
         return false;
@@ -1258,7 +1258,7 @@ bool sm89_gpu_delta_step(int layer, const float* host_state_init, const float* q
 
 void sm89_gpu_ssm_to_host(int layer, float* host_state, int64_t elems) {
     GpuState& st = state();
-    if (!st.ok || layer < 0 || layer >= 128 || st.ssm_dev[layer] == nullptr ||
+    if (!st.ok || layer < 0 || layer >= 256 || st.ssm_dev[layer] == nullptr ||
         elems <= 0 || (size_t) elems != st.ssm_elems[layer])
         return;
     if (cudaMemcpy(host_state, st.ssm_dev[layer], (size_t) elems * sizeof(float),
@@ -1268,16 +1268,31 @@ void sm89_gpu_ssm_to_host(int layer, float* host_state, int64_t elems) {
 
 void sm89_gpu_ssm_from_host(int layer, const float* host_state, int64_t elems) {
     GpuState& st = state();
-    if (!st.ok || layer < 0 || layer >= 128 || elems <= 0 || host_state == nullptr) return;
+    if (!st.ok || layer < 0 || layer >= 256 || elems <= 0 || host_state == nullptr) return;
     if (!ssm_ensure_state(st, layer, (size_t) elems, host_state)) return;
     if (cudaMemcpy(st.ssm_dev[layer], host_state, (size_t) elems * sizeof(float),
                    cudaMemcpyHostToDevice) != cudaSuccess)
         std::fprintf(stderr, "sm89-gpu: ssm_from_host failed\n");
 }
 
+// (Re)seed a device SSM state slot from host (async, stream-ordered
+// before subsequent kernels). Used for verify scratch state.
+bool sm89_gpu_ssm_seed(int layer, const float* host_state, int64_t elems) {
+    GpuState& st = state();
+    if (!st.ok || layer < 0 || layer >= 256 || elems <= 0) return false;
+    if (!ssm_ensure_state(st, layer, (size_t) elems, nullptr)) return false;
+    if (host_state != nullptr) {
+        GPU_CHECK(cudaMemcpyAsync(st.ssm_dev[layer], host_state,
+                                  (size_t) elems * sizeof(float), cudaMemcpyHostToDevice, 0));
+    } else {
+        GPU_CHECK(cudaMemsetAsync(st.ssm_dev[layer], 0, (size_t) elems * sizeof(float), 0));
+    }
+    return true;
+}
+
 void sm89_gpu_ssm_invalidate(int layer) {
     GpuState& st = state();
-    if (!st.ok || layer < 0 || layer >= 128 || st.ssm_dev[layer] == nullptr) return;
+    if (!st.ok || layer < 0 || layer >= 256 || st.ssm_dev[layer] == nullptr) return;
     cudaFree(st.ssm_dev[layer]);
     st.ssm_dev[layer] = nullptr;
     st.ssm_elems[layer] = 0;
