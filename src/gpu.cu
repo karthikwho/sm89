@@ -2284,14 +2284,33 @@ bool sm89_gpu_router(uint32_t type, const uint8_t* w, int64_t rows, int64_t cols
 }
 
 // ---- GPU KV cache + attention (step_batch) ----
-__device__ inline float kv_dequant(const uint8_t* block, int i) {
-    const uint8_t* blk = block + (i >> 5) * 34;
-    uint16_t sh;
-    __builtin_memcpy(&sh, blk, 2);
-    return __half2float(*reinterpret_cast<const __half*>(blk)) *
-           (float) ((const int8_t*) blk)[2 + (i & 31)];
+// KV block formats: Q4_0 (18B/32: f16 scale + 4-bit codes, value =
+// scale*(nibble-8)) by default — halves GPU KV bytes vs Q8_0 (34B/32),
+// matching Basalt's daily --kv q4_0 class; SM89_GPU_KV_Q4=0 selects Q8_0.
+// Both quantize sites and the attention kernel read the same env.
+static bool gpu_kv_q4() {
+    static const bool yes = [] {
+        const char* e = std::getenv("SM89_GPU_KV_Q4");
+        return !(e && e[0] == '0');
+    }();
+    return yes;
+}
+template<bool Q4>
+__device__ inline float kv_dequant_t(const uint8_t* block, int i) {
+    if constexpr (Q4) {
+        const uint8_t* blk = block + (i >> 5) * 18;
+        const float d = __half2float(*reinterpret_cast<const __half*>(blk));
+        const uint8_t byte = blk[2 + ((i & 31) >> 1)];
+        const int nib = (i & 1) ? (byte >> 4) : (byte & 0xF);
+        return d * (float) (nib - 8);
+    } else {
+        const uint8_t* blk = block + (i >> 5) * 34;
+        return __half2float(*reinterpret_cast<const __half*>(blk)) *
+               (float) ((const int8_t*) blk)[2 + (i & 31)];
+    }
 }
 
+template<bool Q4>
 __global__ void attn_kv_kernel(const float* __restrict__ Q, const uint8_t* __restrict__ K,
                                const uint8_t* __restrict__ V, const int32_t* __restrict__ sel,
                                const int32_t* __restrict__ counts, float* __restrict__ out,
@@ -2312,9 +2331,9 @@ __global__ void attn_kv_kernel(const float* __restrict__ Q, const uint8_t* __res
     (void) kb_base;
     for (int c = tid; c < cnt; c += (int) blockDim.x) {
         const int cell = sel[(size_t) b * width + c];
-        const uint8_t* krow = K + (((size_t) cell * NKV) + kvh) * (HD / 32) * 34;
+        const uint8_t* krow = K + (((size_t) cell * NKV) + kvh) * (HD / 32) * (Q4 ? 18 : 34);
         float d = 0.0f;
-        for (int i = 0; i < HD; ++i) d += qsh[i] * kv_dequant(krow, i);
+        for (int i = 0; i < HD; ++i) d += qsh[i] * kv_dequant_t<Q4>(krow, i);
         scores[c] = d * scale;
     }
     __syncthreads();
@@ -2354,8 +2373,8 @@ __global__ void attn_kv_kernel(const float* __restrict__ Q, const uint8_t* __res
         float acc = 0.0f;
         for (int c = 0; c < cnt; ++c) {
             const int cell = sel[(size_t) b * width + c];
-            const uint8_t* vrow = V + (((size_t) cell * NKV) + kvh) * (HD / 32) * 34;
-            acc += scores[c] * kv_dequant(vrow, i);
+            const uint8_t* vrow = V + (((size_t) cell * NKV) + kvh) * (HD / 32) * (Q4 ? 18 : 34);
+            acc += scores[c] * kv_dequant_t<Q4>(vrow, i);
         }
         orow[i] = acc * inv_sum;
     }
@@ -2372,7 +2391,7 @@ bool sm89_gpu_kv_upload(int layer, int64_t cell0, const uint8_t* k_q8, const uin
     if (cell0 + n_rows > cap_cells) return false;
     if ((int64_t) st.kv.size() <= layer) st.kv.resize((size_t) layer + 1);
     GpuState::KvLayer& L = st.kv[(size_t) layer];
-    const int64_t bpc = nkv * (hd / 32) * 34;  // bytes per cell
+    const int64_t bpc = nkv * (hd / 32) * (gpu_kv_q4() ? 18 : 34);  // bytes per cell
     const int64_t need = cell0 + n_rows;
     if (need > L.cap_cells) {
         int64_t newcap = L.cap_cells ? L.cap_cells * 2 : 1024;
@@ -2429,10 +2448,17 @@ bool sm89_gpu_attention(int layer, const float* Q, int64_t B, int64_t NH, int64_
     GPU_CHECK(cudaMemcpyAsync(st.cntbuf, counts, (size_t) B * sizeof(int32_t),
                               cudaMemcpyHostToDevice, 0));
     const int shared_bytes = (int) ((width + HD) * sizeof(float));
-    attn_kv_kernel<<<(int) (B * NH), 256, shared_bytes>>>(
-        (const float*) st.xbuf, (const uint8_t*) L.k, (const uint8_t*) L.v,
-        (const int32_t*) st.selbuf, (const int32_t*) st.cntbuf, (float*) st.ybuf, (int) NH,
-        (int) NKV, (int) HD, (int) width);
+    if (gpu_kv_q4()) {
+        attn_kv_kernel<true><<<(int) (B * NH), 256, shared_bytes>>>(
+            (const float*) st.xbuf, (const uint8_t*) L.k, (const uint8_t*) L.v,
+            (const int32_t*) st.selbuf, (const int32_t*) st.cntbuf, (float*) st.ybuf, (int) NH,
+            (int) NKV, (int) HD, (int) width);
+    } else {
+        attn_kv_kernel<false><<<(int) (B * NH), 256, shared_bytes>>>(
+            (const float*) st.xbuf, (const uint8_t*) L.k, (const uint8_t*) L.v,
+            (const int32_t*) st.selbuf, (const int32_t*) st.cntbuf, (float*) st.ybuf, (int) NH,
+            (int) NKV, (int) HD, (int) width);
+    }
     if (cudaGetLastError() != cudaSuccess) return false;
     GPU_CHECK(cudaMemcpyAsync(use_pin ? st.pybuf : (void*) out, st.ybuf,
                               (size_t) (B * NH * HD) * sizeof(float), cudaMemcpyDeviceToHost, 0));

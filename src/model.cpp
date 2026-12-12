@@ -251,6 +251,16 @@ static void maybe_adapt_pin(ModelImpl& st, const ModelConfig& cfg);
 // GPU decode attention gate: -1 = off, else min position (env
 // SM89_GPU_ATTN_DECODE=1 enables, SM89_GPU_ATTN_DECODE_MINPOS overrides
 // the default 4096 threshold).
+// GPU KV block format: Q4_0 (18B/32) by default; SM89_GPU_KV_Q4=0
+// selects Q8_0 (34B/32). Must agree with gpu.cu's gpu_kv_q4().
+static bool gpu_kv_q4_host() {
+    static const bool yes = [] {
+        const char* e = std::getenv("SM89_GPU_KV_Q4");
+        return !(e && e[0] == '0');
+    }();
+    return yes;
+}
+
 static int64_t gpu_attn_decode_minpos() {
     static const int64_t v = [] {
         const char* e = std::getenv("SM89_GPU_ATTN_DECODE");
@@ -1386,17 +1396,32 @@ uint32_t step_token(ModelImpl& st, const ModelConfig& cfg, uint32_t token) {
             {
                 const int64_t attn_min = gpu_attn_decode_minpos();
                 if (attn_min >= 0 && pos > attn_min) {
+                    const bool kv_q4 = gpu_kv_q4_host();
+                    const int64_t BKB = kv_q4 ? 18 : 34;
                     auto quantize_into = [&](const float* src, int64_t ncells, uint8_t* dst) {
                         const int64_t nblk = NKV * (HD / 32);
                         for (int64_t idx = 0; idx < ncells * nblk; ++idx) {
                             const float* row = src + (size_t) idx * 32;
                             float amax = 0.0f;
                             for (int i = 0; i < 32; ++i) amax = std::max(amax, std::fabs(row[i]));
-                            uint8_t* blk = dst + (size_t) idx * 34;
-                            const float scale = amax / 127.0f;
+                            uint8_t* blk = dst + (size_t) idx * BKB;
+                            const float scale = kv_q4 ? amax / 7.0f : amax / 127.0f;
                             const uint16_t sbits = f32_to_f16(scale);
                             std::memcpy(blk, &sbits, 2);
-                            if (scale > 0.0f) {
+                            if (kv_q4) {
+                                if (scale > 0.0f) {
+                                    const float inv = 1.0f / scale;
+                                    for (int j = 0; j < 16; ++j) {
+                                        int lo = (int) std::lrint(row[2 * j] * inv) + 8;
+                                        int hi = (int) std::lrint(row[2 * j + 1] * inv) + 8;
+                                        lo = std::max(0, std::min(15, lo));
+                                        hi = std::max(0, std::min(15, hi));
+                                        blk[2 + j] = (uint8_t) (lo | (hi << 4));
+                                    }
+                                } else {
+                                    std::memset(blk + 2, 0x88, 16);
+                                }
+                            } else if (scale > 0.0f) {
                                 const float inv = 1.0f / scale;
                                 for (int i = 0; i < 32; ++i) {
                                     int v = (int) std::lrint(row[i] * inv);
@@ -1410,14 +1435,14 @@ uint32_t step_token(ModelImpl& st, const ModelConfig& cfg, uint32_t token) {
                     thread_local std::vector<uint8_t> kq, vq;
                     if (pos == attn_min + 1) {
                         const int64_t ncells = pos + 1;
-                        kq.assign((size_t) ncells * NKV * (HD / 32) * 34, 0);
-                        vq.assign((size_t) ncells * NKV * (HD / 32) * 34, 0);
+                        kq.assign((size_t) ncells * NKV * (HD / 32) * BKB, 0);
+                        vq.assign((size_t) ncells * NKV * (HD / 32) * BKB, 0);
                         quantize_into(ar.kcache.data(), ncells, kq.data());
                         quantize_into(ar.vcache.data(), ncells, vq.data());
                         sm89_gpu_kv_upload((int) l, 0, kq.data(), vq.data(), ncells, NKV, HD);
                     } else {
-                        kq.assign((size_t) NKV * (HD / 32) * 34, 0);
-                        vq.assign((size_t) NKV * (HD / 32) * 34, 0);
+                        kq.assign((size_t) NKV * (HD / 32) * BKB, 0);
+                        vq.assign((size_t) NKV * (HD / 32) * BKB, 0);
                         quantize_into(st.kcur.data(), 1, kq.data());
                         quantize_into(st.vcur.data(), 1, vq.data());
                         sm89_gpu_kv_upload((int) l, pos, kq.data(), vq.data(), 1, NKV, HD);
@@ -2395,7 +2420,9 @@ std::vector<uint32_t> step_batch(ModelImpl& st, const ModelConfig& cfg, const ui
                 }();
                 if (gpu_attn_on) {
                     const int64_t nblk = NKV * (HD / 32);
-                    std::vector<uint8_t> kq((size_t) B * nblk * 34), vq((size_t) B * nblk * 34);
+                    const bool kv_q4 = gpu_kv_q4_host();
+                    const int64_t BKB = kv_q4 ? 18 : 34;
+                    std::vector<uint8_t> kq((size_t) B * nblk * BKB), vq((size_t) B * nblk * BKB);
                     auto quantize_rows = [&](const float* src, std::vector<uint8_t>& dst) {
                         kernels::parallel_for_chunks(B * nblk, (int64_t) B * nblk * 32,
                                                      [&](int64_t i0, int64_t i1) {
@@ -2405,11 +2432,24 @@ std::vector<uint32_t> step_batch(ModelImpl& st, const ModelConfig& cfg, const ui
                                     src + (size_t) idx * 32;  // (b,kvh,blk) lays out [b][kvh][blk] like src rows
                                 float amax = 0.0f;
                                 for (int i = 0; i < 32; ++i) amax = std::max(amax, std::fabs(row[i]));
-                                uint8_t* blk = dst.data() + (size_t) idx * 34;
-                                const float scale = amax / 127.0f;
+                                uint8_t* blk = dst.data() + (size_t) idx * BKB;
+                                const float scale = kv_q4 ? amax / 7.0f : amax / 127.0f;
                                 const uint16_t sbits = f32_to_f16(scale);
                                 std::memcpy(blk, &sbits, 2);
-                                if (scale > 0.0f) {
+                                if (kv_q4) {
+                                    if (scale > 0.0f) {
+                                        const float inv = 1.0f / scale;
+                                        for (int j = 0; j < 16; ++j) {
+                                            int lo = (int) std::lrint(row[2 * j] * inv) + 8;
+                                            int hi = (int) std::lrint(row[2 * j + 1] * inv) + 8;
+                                            lo = std::max(0, std::min(15, lo));
+                                            hi = std::max(0, std::min(15, hi));
+                                            blk[2 + j] = (uint8_t) (lo | (hi << 4));
+                                        }
+                                    } else {
+                                        std::memset(blk + 2, 0x88, 16);
+                                    }
+                                } else if (scale > 0.0f) {
                                     const float inv = 1.0f / scale;
                                     for (int i = 0; i < 32; ++i) {
                                         int v = (int) std::lrint(row[i] * inv);
