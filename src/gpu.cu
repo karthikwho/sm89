@@ -1783,6 +1783,14 @@ bool sm89_gpu_experts_chain(uint32_t tg, const uint8_t* bg, uint64_t sg,
     const size_t bytes_g = (size_t) ffn * (size_t) rb_g;
     const size_t bytes_u = (size_t) ffn * (size_t) rb_u;
     const size_t bytes_d = (size_t) N * (size_t) rb_d;
+    static const bool chain_timing = [] {
+        const char* e = std::getenv("SM89_TIMING");
+        return e && e[0] == '1';
+    }();
+    using cclk = std::chrono::steady_clock;
+    static thread_local double t_up = 0, t_launch = 0, t_sync = 0;
+    static thread_local int64_t t_calls = 0;
+    const auto ct0 = chain_timing ? cclk::now() : cclk::time_point{};
     if (!upload_misses) {
         for (int64_t i = 0; i < n_exp; ++i) {
             if (!peek_resident(bg + (size_t) ids[i] * (size_t) sg, bytes_g, tg) ||
@@ -1801,6 +1809,7 @@ bool sm89_gpu_experts_chain(uint32_t tg, const uint8_t* bg, uint64_t sg,
                     &host_ptrs[(size_t) 2 * (size_t) n_exp + (size_t) i]))
             return false;
     }
+    const auto ct1 = chain_timing ? cclk::now() : cclk::time_point{};
     const int64_t gate_elems = n_exp * ffn;
     const int64_t down_elems = n_exp * N;
     if (!ensure_buffer(&st.pbuf, &st.pcap, (size_t) 3 * (size_t) n_exp * sizeof(void*)) ||
@@ -1856,10 +1865,23 @@ bool sm89_gpu_experts_chain(uint32_t tg, const uint8_t* bg, uint64_t sg,
     if (!launch_grouped(td, 2 * n_exp, (const float*) st.ch_g, (float*) st.ybuf, N,
                         ffn, down_elems))
         return false;
+    const auto ct2 = chain_timing ? cclk::now() : cclk::time_point{};
     GPU_CHECK(cudaMemcpyAsync(st.pybuf, st.ybuf, (size_t) down_elems * sizeof(float),
                               cudaMemcpyDeviceToHost, 0));
     GPU_CHECK(cudaStreamSynchronize(0));
     std::memcpy(y_down, st.pybuf, (size_t) down_elems * sizeof(float));
+    if (chain_timing) {
+        const auto ct3 = cclk::now();
+        t_up += std::chrono::duration<double, std::milli>(ct1 - ct0).count();
+        t_launch += std::chrono::duration<double, std::milli>(ct2 - ct1).count();
+        t_sync += std::chrono::duration<double, std::milli>(ct3 - ct2).count();
+        if (++t_calls % 2560 == 0) {
+            std::fprintf(stderr,
+                         "sm89-chain calls=%lld upload=%.1fms launch=%.1fms sync=%.1fms\n",
+                         (long long) t_calls, t_up, t_launch, t_sync);
+            t_up = t_launch = t_sync = 0;
+        }
+    }
     return true;
 }
 
