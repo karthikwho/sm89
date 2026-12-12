@@ -2016,7 +2016,7 @@ std::vector<uint32_t> step_batch(ModelImpl& st, const ModelConfig& cfg, const ui
         return e && e[0] == '1';
     }();
     using bclk = std::chrono::steady_clock;
-    static thread_local double bacc[6] = {};
+    static thread_local double bacc[9] = {};
     static thread_local int64_t bcalls = 0;
     auto blast = bclk::now();
     int bcur = 0;
@@ -2705,6 +2705,7 @@ std::vector<uint32_t> step_batch(ModelImpl& st, const ModelConfig& cfg, const ui
             egate_all.assign((size_t) B * kk * ffn, 0.0f);
             eup_all.assign((size_t) B * kk * ffn, 0.0f);
             edown_all.assign((size_t) B * kk * N, 0.0f);
+            bsw(6);
             bool grouped = kernels::experts_chain_batch(
                 w.ffn_gate_exps.type, w.ffn_gate_exps.data, gstride,
                 w.ffn_up_exps.type, w.ffn_up_exps.data, ustride,
@@ -2757,6 +2758,7 @@ std::vector<uint32_t> step_batch(ModelImpl& st, const ModelConfig& cfg, const ui
                     }
                 }
             }
+            bsw(7);
             sgate_all.assign((size_t) B * cfg.shared_expert_ffn, 0.0f);
             sup_all.assign((size_t) B * cfg.shared_expert_ffn, 0.0f);
             sdown_all.assign((size_t) B * N, 0.0f);
@@ -2825,8 +2827,9 @@ std::vector<uint32_t> step_batch(ModelImpl& st, const ModelConfig& cfg, const ui
     bsw(0);
     if (batch_timing && (++bcalls % 16) == 0) {
         std::fprintf(stderr,
-                     "sm89-batch-timing calls=%lld other=%.1f ple=%.1f ssmprep=%.1f delta=%.1f attn=%.1f ffn=%.1f ms\n",
-                     (long long) bcalls, bacc[0], bacc[1], bacc[2], bacc[3], bacc[4], bacc[5]);
+                     "sm89-batch-timing calls=%lld other=%.1f ple=%.1f ssmprep=%.1f delta=%.1f attn=%.1f ffn_hc_router=%.1f ffn_experts=%.1f ffn_shared=%.1f ms\n",
+                     (long long) bcalls, bacc[0], bacc[1], bacc[2], bacc[3], bacc[4], bacc[5],
+                     bacc[6], bacc[7]);
         for (double& v : bacc) v = 0.0;
     }
     return preds;
