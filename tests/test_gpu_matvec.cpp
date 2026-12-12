@@ -251,8 +251,52 @@ static void check_delta() {
     CHECK(true, "gpu delta available-or-skipped");
 }
 
+// Basalt MMVQ row-invariance: a B=4 multi-column call must be bitwise
+// equal to B=1 calls per column (exact layout). Requires SM89_MMVQ=1
+// (set here); without GPU it compares CPU batch vs CPU single (also equal).
+static void check_mmvq_invariance() {
+    const int64_t rows = 512, cols = 2048;
+    const size_t row_bytes = 34 * 64;
+    std::vector<uint8_t> w((size_t) rows * row_bytes);
+    for (auto& b : w) b = rnd8();
+    for (int64_t r = 0; r < rows; ++r) {
+        uint8_t* row = w.data() + (size_t) r * row_bytes;
+        for (int64_t b = 0; b < cols / 32; ++b) {
+            uint16_t d = 0x3800;
+            std::memcpy(row + b * 34, &d, 2);
+        }
+    }
+    const int64_t B = 4;
+    std::vector<float> X((size_t) B * (size_t) cols);
+    for (size_t i = 0; i < X.size(); ++i) X[i] = (float) (((int) i * 53) % 89 - 44) / 17.0f;
+    std::vector<float> YB((size_t) B * (size_t) rows);
+    sm89::kernels::matvec_batch(w.data(), 8, rows, cols, X.data(), B, YB.data());
+    bool ok = true;
+    for (int64_t j = 0; j < B; ++j) {
+        std::vector<float> Y1((size_t) rows);
+        sm89::kernels::matvec_batch(w.data(), 8, rows, cols, X.data() + (size_t) j * cols, 1,
+                                    Y1.data());
+        if (std::memcmp(YB.data() + (size_t) j * rows, Y1.data(),
+                        (size_t) rows * sizeof(float)) != 0) {
+            for (int64_t r = 0; r < rows; ++r) {
+                if (YB[(size_t) j * rows + r] != Y1[(size_t) r]) {
+                    std::printf("mmvq invariance col%lld row%lld multi=%.9g single=%.9g\n",
+                                (long long) j, (long long) r, YB[(size_t) j * rows + r],
+                                Y1[(size_t) r]);
+                    break;
+                }
+            }
+            ok = false;
+            break;
+        }
+    }
+    std::printf("MMVQ Q8_0 row-invariance B=4 vs B=1: %s\n", ok ? "OK" : "FAIL");
+    CHECK(ok, "mmvq row invariance");
+}
+
 int main() {
     setenv("SM89_GPU_EXPERTS_UPLOAD", "1", 1);
+    setenv("SM89_MMVQ", "1", 1);
     // Shapes cross the 1M-MAC GPU dispatch threshold.
     check_type(8, 64, 2048, 34 * 64, "Q8_0 gpu matvec");
     check_type(8, 260, 8192, 34 * 256, "Q8_0 tall gpu matvec");
@@ -261,6 +305,9 @@ int main() {
     check_type(23, 512, 2048, 136 * 8, "IQ4_XS expert-shape gpu matvec");
     check_type(13, 2048, 512, 176 * 2, "Q5_K expert-shape gpu matvec");
     check_batch(8, 64, 2048, 34 * 64, 4, "Q8_0 batch gpu matvec");
+    setenv("SM89_MMVQ_B1", "1", 1);
+    check_mmvq_invariance();
+    setenv("SM89_MMVQ_B1", "0", 1);
     check_batch(8, 260, 8192, 34 * 256, 3, "Q8_0 tall batch gpu matvec");
     check_batch(14, 64, 2048, 210 * 8, 4, "Q6_K batch gpu matvec");
     check_batch(14, 1024, 2048, 210 * 8, 2, "Q6_K lm_head-shape batch gpu matvec");

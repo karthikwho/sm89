@@ -753,6 +753,8 @@ struct GpuState {
     size_t cntcap = 0;
     void* xidxbuf = nullptr;
     size_t xidxcap = 0;
+    void* q81buf = nullptr;  // MMVQ q8_1 quantized activations
+    size_t q81cap = 0;
     void* qbuf = nullptr;    // DP4A quantized activations (int8)
     size_t qcap = 0;
     void* abuf = nullptr;    // DP4A activation scales (float)
@@ -951,6 +953,213 @@ void maybe_register_prof() {
     if (prof_wanted() && !done) { done = true; std::atexit(print_profile); }
 }
 
+// ---- Multi-column Q8_0 matvec (MMVQ), adapted from Basalt-Ada ----
+// Adapted from Basalt-Ada src/kernels/cuda/native_mmvq.cu (MIT,
+// Copyright (c) 2026 Jesús Gulfo; itself adapted from llama.cpp
+// ggml-cuda, MIT, Copyright (c) 2023-2026 The ggml authors).
+// Changes from upstream: PDL calls removed (no-op on sm_89 anyway),
+// SmallK=false layout only (cols >= 1024), exact multi-column layout
+// (every column bitwise equal to a single-column call).
+namespace mmvq_port {
+
+struct Q81Block {
+    half2 ds;
+    int8_t qs[32];
+};
+struct Q80Block {
+    half d;
+    int8_t qs[32];
+};
+static_assert(sizeof(Q81Block) == 36 && alignof(Q81Block) == 4);
+static_assert(sizeof(Q80Block) == 34 && alignof(Q80Block) == 2 && offsetof(Q80Block, qs) == 2);
+
+constexpr int WARP = 32;
+constexpr int WARPS = 4;
+constexpr int Q8K = 32;
+
+__device__ __forceinline__ float warp_sum_xor(float x) {
+#pragma unroll
+    for (int offset = WARP / 2; offset > 0; offset >>= 1)
+        x += __shfl_xor_sync(0xffffffff, x, offset, WARP);
+    return x;
+}
+__device__ __forceinline__ float warp_max_xor(float x) {
+#pragma unroll
+    for (int offset = WARP / 2; offset > 0; offset >>= 1)
+        x = fmaxf(x, __shfl_xor_sync(0xffffffff, x, offset, WARP));
+    return x;
+}
+// q8_1 scale/sum kept finite (Basalt q8_1_finite.hpp, MIT): blocks that
+// were finite before are stored bit-for-bit as before.
+__device__ __forceinline__ float q81_finite(float v) {
+    return fabsf(v) > 65504.0f ? copysignf(65504.0f, v) : v;
+}
+__device__ __forceinline__ int8_t q81_quant(const float xi, const float d, const float amax) {
+    if (amax == 0.0f) return 0;
+    const float q = roundf(xi / d);
+    return (int8_t) (q > 127.0f ? 127.0f : q < -127.0f ? -127.0f : q);
+}
+__device__ __forceinline__ half2 q81_ds(const float d, const float sum) {
+    return make_half2(__float2half(q81_finite(d)), __float2half(q81_finite(sum)));
+}
+__device__ __forceinline__ int load_int_b2(const void* ptr, int i32) {
+    const auto* x = static_cast<const uint16_t*>(ptr);
+    int value = x[2 * i32] << 0;
+    value |= x[2 * i32 + 1] << 16;
+    return value;
+}
+
+__launch_bounds__(256, 1)
+__global__ void quantize_q8_1_kernel(const float* __restrict__ x,
+                                     Q81Block* __restrict__ y, int n_in) {
+    const int i = int(blockIdx.x) * 256 + int(threadIdx.x);
+    if (i >= n_in) return;  // n_in is a multiple of 32: only whole warps return.
+    const float xi = x[i];
+    const float amax = warp_max_xor(fabsf(xi));
+    const float sum = warp_sum_xor(xi);
+    const float d = q81_finite(amax / 127.0f);
+    const int8_t q = q81_quant(xi, d, amax);
+    y[i / Q8K].qs[i % Q8K] = q;
+    if (i % Q8K == 0) y[i / Q8K].ds = q81_ds(d, sum);
+}
+
+// Q8_0 weight words and scales, plain or (Stream) cache-streaming.
+template<bool Stream> __device__ __forceinline__ int q80_word(const int8_t* qs, int i32) {
+    if constexpr (Stream) {
+        const auto* x = reinterpret_cast<const unsigned short*>(qs);
+        int value = __ldcs(x + 2 * i32);
+        value |= __ldcs(x + 2 * i32 + 1) << 16;
+        return value;
+    } else {
+        return load_int_b2(qs, i32);
+    }
+}
+template<bool Stream> __device__ __forceinline__ float q80_scale(const Q80Block* b) {
+    if constexpr (Stream) return __half2float(__ldcs(&b->d));
+    else return b->d;
+}
+template<bool Stream> __device__ __forceinline__ float small_q8_dot_s(const Q80Block* __restrict__ w,
+                                                                    const Q81Block* __restrict__ x, int iqs) {
+    int sumi = 0;
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const int v = q80_word<Stream>(w->qs, iqs + i);
+        const int u = reinterpret_cast<const int*>(x->qs)[iqs + i];
+        sumi = __dp4a(v, u, sumi);
+    }
+    const float d0 = q80_scale<Stream>(w);
+    const float d1 = __low2float(x->ds);
+    return d0 * d1 * float(sumi);
+}
+
+// NCOLS > 1: columns j read x + j * (n_in / 32) and write y + j * n_out,
+// each weight block loaded once for all of them; each column's sums are
+// the one-column kernel's in the same order (bitwise a one-column call).
+template<bool SmallK, bool Stream, int NCOLS>
+__device__ __forceinline__ void small_q80_body(const Q80Block* __restrict__ w, const Q81Block* __restrict__ x,
+                                               float* __restrict__ y, int n_in, int n_out, int bx) {
+    static_assert(NCOLS == 1 || !SmallK, "columns take the one-row layout");
+    constexpr int Qi = 8;
+    constexpr int ROWS = SmallK ? WARPS : 1;
+    constexpr int BLOCKS_PER_ITER = 2 * WARPS * WARP / Qi;
+    constexpr int NPRE = 3;
+    const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
+    const int row0 = ROWS * bx;
+    const int blocks_per_row = n_in / 32;
+    const int x_stride = n_in / 32;
+    const int kbx0 = tid / (Qi / 2);
+    const int kqs = 2 * (tid % (Qi / 2));
+    float d0[ROWS][NPRE];
+    int v0[ROWS][NPRE], v1[ROWS][NPRE];
+#pragma unroll
+    for (int p = 0; p < NPRE; ++p) {
+        const int kbx = kbx0 + p * BLOCKS_PER_ITER;
+#pragma unroll
+        for (int i = 0; i < ROWS; ++i) {
+            if (kbx < blocks_per_row && row0 + i < n_out) {
+                const Q80Block* b = w + std::size_t(row0 + i) * blocks_per_row + kbx;
+                v0[i][p] = q80_word<Stream>(b->qs, kqs);
+                v1[i][p] = q80_word<Stream>(b->qs, kqs + 1);
+                d0[i][p] = q80_scale<Stream>(b);
+            }
+        }
+    }
+    float tmp[NCOLS][ROWS] = {};
+#pragma unroll
+    for (int p = 0; p < NPRE; ++p) {
+        const int kbx = kbx0 + p * BLOCKS_PER_ITER;
+        if (kbx < blocks_per_row) {
+#pragma unroll
+            for (int j = 0; j < NCOLS; ++j) {
+                const Q81Block* xj = x + std::size_t(j) * x_stride + kbx;
+                const int* u = reinterpret_cast<const int*>(xj->qs);
+                const float d1 = __low2float(xj->ds);
+#pragma unroll
+                for (int i = 0; i < ROWS; ++i) {
+                    if (row0 + i < n_out) {
+                        int sumi = 0;
+                        sumi = __dp4a(v0[i][p], u[kqs], sumi);
+                        sumi = __dp4a(v1[i][p], u[kqs + 1], sumi);
+                        tmp[j][i] += d0[i][p] * d1 * float(sumi);
+                    }
+                }
+            }
+        }
+    }
+    for (int kbx = kbx0 + NPRE * BLOCKS_PER_ITER; kbx < blocks_per_row; kbx += BLOCKS_PER_ITER) {
+#pragma unroll
+        for (int i = 0; i < ROWS; ++i) {
+            if (row0 + i < n_out) {
+                const std::size_t block = std::size_t(row0 + i) * blocks_per_row + kbx;
+                if constexpr (NCOLS == 1) {
+                    tmp[0][i] += small_q8_dot_s<Stream>(w + block, x + kbx, kqs);
+                } else {
+                    const int a0 = q80_word<Stream>(w[block].qs, kqs), a1 = q80_word<Stream>(w[block].qs, kqs + 1);
+                    const float d = q80_scale<Stream>(w + block);
+#pragma unroll
+                    for (int j = 0; j < NCOLS; ++j) {
+                        const Q81Block* xj = x + std::size_t(j) * x_stride + kbx;
+                        const int* u = reinterpret_cast<const int*>(xj->qs);
+                        int sumi = 0;
+                        sumi = __dp4a(a0, u[kqs], sumi);
+                        sumi = __dp4a(a1, u[kqs + 1], sumi);
+                        tmp[j][i] += d * __low2float(xj->ds) * float(sumi);
+                    }
+                }
+            }
+        }
+    }
+    __shared__ float partial[WARPS - 1][NCOLS][ROWS][WARP];
+    if (threadIdx.y > 0) {
+#pragma unroll
+        for (int j = 0; j < NCOLS; ++j)
+#pragma unroll
+            for (int i = 0; i < ROWS; ++i) partial[threadIdx.y - 1][j][i][threadIdx.x] = tmp[j][i];
+    }
+    __syncthreads();
+    if (threadIdx.y > 0) return;
+#pragma unroll
+    for (int j = 0; j < NCOLS; ++j) {
+#pragma unroll
+        for (int i = 0; i < ROWS; ++i) {
+#pragma unroll
+            for (int l = 0; l < WARPS - 1; ++l) tmp[j][i] += partial[l][j][i][threadIdx.x];
+            tmp[j][i] = warp_sum_xor(tmp[j][i]);
+            if (threadIdx.x == i && row0 + i < n_out) y[std::size_t(j) * n_out + row0 + i] = tmp[j][i];
+        }
+    }
+}
+
+template<bool SmallK, bool Stream = false, int NCOLS = 1>
+__launch_bounds__(WARPS * WARP, NCOLS > 1 ? 8 : 1)
+__global__ void small_q80_kernel(const Q80Block* __restrict__ w,
+                                 const Q81Block* __restrict__ x,
+                                 float* __restrict__ y, int n_in, int n_out) {
+    small_q80_body<SmallK, Stream, NCOLS>(w, x, y, n_in, n_out, int(blockIdx.x));
+}
+
+}  // namespace mmvq_port
+
 static bool matvec_gpu_impl(uint32_t type, const uint8_t* w, int64_t rows, int64_t cols,
                             const float* x, float* y, int64_t nbatch) {
     GpuState& st = state();
@@ -1005,7 +1214,47 @@ static bool matvec_gpu_impl(uint32_t type, const uint8_t* w, int64_t rows, int64
     if (launched) {
         // fall through to copies below
     } else if (type == 8) {
-        if (rows < 2048) {
+        // MMVQ multi-column (Basalt native_mmvq port): q8_1 activations,
+        // weights read once for all columns. Default on for verify
+        // windows (2<=B<=8); B=1 stays on float kernels (faster there)
+        // unless SM89_MMVQ_B1=1 (row-invariance tests). SM89_MMVQ=0
+        // disables entirely. Per-call getenv so tests can toggle.
+        bool mmvq_done = false;
+        {
+            const char* e = std::getenv("SM89_MMVQ");
+            const bool mmvq_on = !(e && e[0] == '0');
+            const char* e1 = std::getenv("SM89_MMVQ_B1");
+            const bool mmvq_b1 = e1 && e1[0] == '1';
+            if (mmvq_on && (nbatch >= 2 || (nbatch == 1 && mmvq_b1)) && nbatch <= 8 &&
+                cols >= 1024 && cols % 32 == 0) {
+                const size_t qbytes =
+                    (size_t) nbatch * (size_t) (cols / 32) * sizeof(mmvq_port::Q81Block);
+                if (ensure_buffer(&st.q81buf, &st.q81cap, qbytes)) {
+                    const int n_total = (int) (cols * nbatch);
+                    mmvq_port::quantize_q8_1_kernel<<<(unsigned) ((n_total + 255) / 256), 256>>>(
+                        (const float*) st.xbuf, (mmvq_port::Q81Block*) st.q81buf, n_total);
+                    const dim3 threads(mmvq_port::WARP, mmvq_port::WARPS);
+                    const dim3 blocks((unsigned) rows);
+                    const auto* wq = (const mmvq_port::Q80Block*) dev_w;
+                    const auto* xq = (const mmvq_port::Q81Block*) st.q81buf;
+                    float* yq = (float*) st.ybuf;
+                    switch (nbatch) {
+                        case 1: mmvq_port::small_q80_kernel<false, false, 1><<<blocks, threads>>>(wq, xq, yq, (int) cols, (int) rows); break;
+                        case 2: mmvq_port::small_q80_kernel<false, false, 2><<<blocks, threads>>>(wq, xq, yq, (int) cols, (int) rows); break;
+                        case 3: mmvq_port::small_q80_kernel<false, false, 3><<<blocks, threads>>>(wq, xq, yq, (int) cols, (int) rows); break;
+                        case 4: mmvq_port::small_q80_kernel<false, false, 4><<<blocks, threads>>>(wq, xq, yq, (int) cols, (int) rows); break;
+                        case 5: mmvq_port::small_q80_kernel<false, false, 5><<<blocks, threads>>>(wq, xq, yq, (int) cols, (int) rows); break;
+                        case 6: mmvq_port::small_q80_kernel<false, false, 6><<<blocks, threads>>>(wq, xq, yq, (int) cols, (int) rows); break;
+                        case 7: mmvq_port::small_q80_kernel<false, false, 7><<<blocks, threads>>>(wq, xq, yq, (int) cols, (int) rows); break;
+                        default: mmvq_port::small_q80_kernel<false, false, 8><<<blocks, threads>>>(wq, xq, yq, (int) cols, (int) rows); break;
+                    }
+                    mmvq_done = cudaGetLastError() == cudaSuccess;
+                }
+            }
+        }
+        if (mmvq_done) {
+            // fall through to copies below
+        } else if (rows < 2048) {
             matvec_q8_0_block_kernel<<<(int)(rows * nbatch), 256>>>(
                 (const uint8_t*)dev_w, (const float*)st.xbuf, (float*)st.ybuf,
                 (int)rows, (int)cols, rb, (int)nbatch);

@@ -1,15 +1,21 @@
 # Third-party references
 
-SM89 contains no copied code. The projects below were studied as references
-for formats, algorithms, and optimization techniques; every line of SM89 is
-original work written for this codebase. All are MIT-licensed, so even
-adaptation would be permitted with attribution, which is recorded here for
-completeness.
+SM89 is original work except for the adapted components listed below,
+recorded with their licenses. Everything else was studied as a reference
+for formats, algorithms, and optimization techniques.
+
+Adapted code:
+
+| File(s) | Origin | License |
+|---|---|---|
+| Multi-column Q8_0 matvec section (q8_1 quantizer + `small_q80_body`) in `src/gpu.cu` | Basalt-Ada `src/kernels/cuda/native_mmvq.cu`, itself adapted from llama.cpp ggml-cuda | MIT (Copyright (c) 2026 Jesús Gulfo; Copyright (c) 2023-2026 The ggml authors) |
+
+References:
 
 | Project | License | What was referenced |
 |---|---|---|
 | [llama.cpp](https://github.com/ggml-org/llama.cpp) (incl. ggml) | MIT | GGUF format semantics, Q4_K/Q5_K/Q8_0 block layouts and scale packing, Qwen pre-tokenizer regex, vec_dot fusion design, thread-pool partitioning |
-| [Basalt-Ada](https://github.com/KurrynDev13/Basalt-Ada) (local fork used as daily driver) | MIT | qwen4exp architecture semantics: gated-delta recurrence, compressed-attention indexer, hyper-connection mixing, MoE routing, PLE lookup; adaptive tier concepts |
+| [Basalt-Ada](https://github.com/KurrynDev13/Basalt-Ada) (local fork used as daily driver) | MIT | qwen4exp architecture semantics: gated-delta recurrence, compressed-attention indexer, hyper-connection mixing, MoE routing, PLE lookup; adaptive tier concepts; speculative cost-model controller design |
 | gguf-py (part of llama.cpp) | MIT | Independent dequantization reference used to cross-check SM89 dequantizers bit-for-bit in tests |
 
 ## Papers / literature consulted
