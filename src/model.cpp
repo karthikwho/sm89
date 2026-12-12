@@ -1534,7 +1534,10 @@ uint32_t step_token(ModelImpl& st, const ModelConfig& cfg, uint32_t token) {
             bool gpu_done = false;
             {
                 const int64_t attn_min = gpu_attn_decode_minpos();
-                if (attn_min >= 0 && pos > attn_min) {
+                // kv_upto==pos+1 iff every cell is resident in the GPU KV
+                // cache; past the device cap uploads fail and the kernel
+                // would read unwritten cells - stay on CPU there.
+                if (attn_min >= 0 && pos > attn_min && ar.kv_upto == pos + 1) {
                     int32_t cnt = (int32_t) st.sel_ids.size();
                     gpu_done = sm89_gpu_attention((int) l, st.attn_gated.data(), 1, NH, NKV, HD,
                                                   st.sel_ids.data(), &cnt, cnt, attn_out);
