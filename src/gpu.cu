@@ -643,7 +643,7 @@ __global__ void matvec_grouped_kernel(const uint8_t* const* __restrict__ ptrs,
             const int sc6 = (int)(((sl[g / 2] >> (4 * (g % 2))) & 0xF) |
                                   (((sh >> (2 * g)) & 0x3) << 4));
             scale = d * (float) (sc6 - 32);
-            __builtin_memcpy(&packed, qs + g * 16 + (hi ? within - 16 : within), 8);
+            packed = __ldcs((const uint64_t*) (qs + g * 16 + (hi ? within - 16 : within)));
         };
         uint64_t packed = 0;
         float scale = 0.0f;
@@ -679,10 +679,10 @@ __global__ void matvec_grouped_kernel(const uint8_t* const* __restrict__ ptrs,
                 scale_min_k4_dev(seg, scales, sc, m);
                 const float scv = d * (float) sc;
                 const float mnv = min * (float) m;
-                uint64_t packed;
-                __builtin_memcpy(&packed, ql + grp * 32 + (lane & 3) * 8, 8);
+                uint64_t packed = __ldcs((const uint64_t*) (ql + grp * 32 + (lane & 3) * 8));
                 uint64_t qh64 = 0;
-                if constexpr (KIND == 13) __builtin_memcpy(&qh64, qh + (lane & 3) * 8, 8);
+                if constexpr (KIND == 13)
+                    qh64 = __ldcs((const uint64_t*) (qh + (lane & 3) * 8));
                 const float* xseg = xi + b * 256 + lane * 8;
                 // Sub-accumulate qv*x over the lane's 8 elems; scales are
                 // applied once per chunk (scv*sub - mnv*sum(x_chunk)).
