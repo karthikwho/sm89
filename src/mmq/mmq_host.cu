@@ -9,12 +9,15 @@
 #include <cstdio>
 #include <cstdlib>
 #include <mutex>
+#include <stdexcept>
 #include <vector>
 #include "basalt/log.hpp"
 
 [[noreturn]] void ggml_cuda_error(const char * stmt, const char * func, const char * file, int line, const char * msg) {
     basalt::log::error("basalt", "mmq: %s: %s\n  in %s at %s:%d", msg, stmt, func, file, line);
-    std::abort();
+    // SM89 adaptation: throw (caught by the dispatch wrapper -> fallback
+    // path) instead of aborting the server process.
+    throw std::runtime_error(msg);
 }
 
 int ggml_cuda_get_device() {

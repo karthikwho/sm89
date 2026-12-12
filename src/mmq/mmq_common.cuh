@@ -20,6 +20,7 @@
 #include <cstdlib>
 #include <limits>
 #include <memory>
+#include <stdexcept>
 
 #define GGML_COMMON_DECL_CUDA
 #define GGML_COMMON_IMPL_CUDA
@@ -36,7 +37,9 @@
 #define GGML_UNUSED(x) (void) (x)
 #define GGML_UNUSED_VARS(...) do { (void) sizeof((__VA_ARGS__, 0)); } while (0)
 #define GGML_PAD(x, n) (((x) + (n) - 1) & ~((n) - 1))
-#define GGML_ABORT(...) do { basalt::log::error("basalt", __VA_ARGS__); std::abort(); } while (0)
+// SM89 adaptation: throw instead of abort() so the server wrapper can
+// fall back to the flat experts path on any MMQ failure.
+#define GGML_ABORT(...) do { basalt::log::error("basalt", __VA_ARGS__); throw std::runtime_error("ggml abort"); } while (0)
 #define GGML_ASSERT(x) if (!(x)) GGML_ABORT("GGML_ASSERT(%s) failed", #x)
 
 [[noreturn]] void ggml_cuda_error(const char * stmt, const char * func, const char * file, int line, const char * msg);

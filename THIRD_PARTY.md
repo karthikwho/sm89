@@ -9,6 +9,7 @@ Adapted code:
 | File(s) | Origin | License |
 |---|---|---|
 | Multi-column Q8_0 matvec section (q8_1 quantizer + `small_q80_body`) in `src/gpu.cu` | Basalt-Ada `src/kernels/cuda/native_mmvq.cu`, itself adapted from llama.cpp ggml-cuda | MIT (Copyright (c) 2026 Jesús Gulfo; Copyright (c) 2023-2026 The ggml authors) |
+| MMQ prefill framework in `src/mmq/` (headers, kernels, instances, host glue, `moe_mmq.cu` grouped dispatch) | Basalt-Ada `src/prefill/mmq/` + `src/prefill/moe_mmq.cu`, itself llama.cpp ggml-cuda MMQ (commit 3cf03257) | MIT. SM89 adaptations: `ck()` records a sticky failure flag instead of `exit(1)`, `GGML_ABORT`/`ggml_cuda_error` throw instead of `abort()` (dispatch wrapper catches and falls back); minimal shims for `basalt/log.hpp` and `basalt/core/device.hpp`; `ggml_shim.cpp` type-size queries. See file headers. |
 
 References:
 

@@ -5,6 +5,7 @@
 #include "mmq.cuh"
 #include "quantize.cuh"
 
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <type_traits>
@@ -13,10 +14,17 @@
 namespace basalt::prefill::mmq {
 namespace {
 
+// SM89 adaptation: record failures instead of exit(1) (a server must
+// degrade to the fallback path, not die). The dispatch wrapper checks
+// failed() after each phase.
+thread_local bool g_failed = false;
+
 void ck(cudaError_t e, const char* what) {
     if (e != cudaSuccess) {
-        basalt::log::error("basalt", "prefill mmq: %s: %s", what, cudaGetErrorString(e));
-        std::exit(1);
+        static std::atomic<int> logged{0};
+        if (logged.fetch_add(1) < 8)
+            basalt::log::error("basalt", "prefill mmq: %s: %s", what, cudaGetErrorString(e));
+        g_failed = true;
     }
 }
 
@@ -171,6 +179,9 @@ void with_type(ggml_type t, F&& f) {
 }
 
 }  // namespace
+
+bool failed() { return g_failed; }
+void clear_failed() { g_failed = false; }
 
 bool built() { return true; }
 

@@ -12,6 +12,11 @@ namespace basalt::prefill::mmq {
 
 /// This build has the MMQ path (the ggml sources were available to the build).
 bool built();
+/// SM89 adaptation: sticky MMQ failure flag (replaces Basalt's exit(1)
+/// in ck()). The dispatch wrapper clears it on entry and falls back to
+/// its non-MMQ path when set.
+bool failed();
+void clear_failed();
 /// MMQ covers this ggml type (the i-quants, Q2_0, NVFP4, the K-quants Q2_K to Q6_K, and Q5_0 / Q5_1 / Q8_0).
 bool supported(int ggml_type);
 /// `supported`, and on every visible GPU llama.cpp's MMQ has a tile for this type and a weight matrix of

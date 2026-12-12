@@ -918,7 +918,28 @@ bool upload(const void* host, size_t bytes, uint32_t type, bool expert, void** d
     }
     if (expert) {
         ++st.expert_misses;
-        const size_t cap = expert_cap_bytes();
+        // Budget experts against total VRAM minus dense-resident uploads
+        // and a reserve (KV growth + MMQ workspace): on a 6GB card the
+        // flat 2304MiB cap plus ~2.9GB dense left <700MiB, starving MMQ
+        // workspace allocations in long-lived server processes.
+        size_t cap = expert_cap_bytes();
+        static const size_t total_vram = [] {
+            size_t free_b = 0, total_b = 0;
+            if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && total_b > 0) return total_b;
+            return (size_t) 0;
+        }();
+        static const size_t reserve_bytes = [] {
+            const char* e = std::getenv("SM89_GPU_RESERVE_MB");
+            const uint64_t mb = e ? (uint64_t) std::strtoull(e, nullptr, 10) : 1536;
+            return (size_t) (mb * 1024ull * 1024ull);
+        }();
+        if (total_vram > 0) {
+            const size_t dense =
+                st.resident >= st.expert_resident ? st.resident - st.expert_resident : 0;
+            const size_t room =
+                total_vram > dense + reserve_bytes ? total_vram - dense - reserve_bytes : 0;
+            cap = std::min(cap, room);
+        }
         // Evict least-recently-used expert entries until the new one fits.
         while (st.expert_resident + bytes > cap) {
             if (!evict_lru_expert(st)) break;
@@ -2477,6 +2498,18 @@ bool sm89_gpu_mmq_experts(uint32_t tg, const uint8_t* bg, uint64_t sg,
                           const float* x, float* y_down) {
     namespace mmq = basalt::prefill::mmq;
     GpuState& st = state();
+    // Failure latch: after an MMQ workspace OOM, don't retry (and fail
+    // slowly) on every layer/chunk - fall back until the retry window
+    // passes (expert evictions may have freed space by then).
+    static thread_local std::chrono::steady_clock::time_point mmq_fail_at{};
+    static const int64_t mmq_retry_sec = [] {
+        const char* e = std::getenv("SM89_MMQ_RETRY_SEC");
+        return e ? (int64_t) std::atoll(e) : (int64_t) 120;
+    }();
+    if (mmq_fail_at != std::chrono::steady_clock::time_point{} &&
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - mmq_fail_at).count() <
+            (double) mmq_retry_sec)
+        return false;
     if (!st.ok || !st.stream || n_entries <= 0 || group_size <= 0 ||
         n_entries % group_size != 0 || ffn <= 0 || N <= 0 || x == nullptr ||
         y_down == nullptr || ids == nullptr)
@@ -2555,6 +2588,11 @@ bool sm89_gpu_mmq_experts(uint32_t tg, const uint8_t* bg, uint64_t sg,
         const uint64_t k = ((uint64_t) (uint32_t) t << 32) | (uint64_t) rows;
         if (loaded.insert(k).second) basalt::prefill::mmq::load(t, rows);
     };
+    // Vendored MMQ error paths throw (SM89 adaptation of ck/GGML_ABORT/
+    // ggml_cuda_error): catch here and degrade to the caller's fallback
+    // instead of dying - a server must never exit on an MMQ failure.
+    basalt::prefill::mmq::clear_failed();
+    try {
     load_once((int) tg, ffn);
     load_once((int) tu, ffn);
     load_once((int) td, N);
@@ -2563,9 +2601,16 @@ bool sm89_gpu_mmq_experts(uint32_t tg, const uint8_t* bg, uint64_t sg,
     GPU_CHECK(cudaMemcpyAsync(st.mmq_ids, sorted_rows.data(),
                               (size_t) n_entries * sizeof(int32_t), cudaMemcpyHostToDevice, S));
     basalt::prefill::mmq::iota((int32_t*) st.mmq_iota, n_entries, (void*) S);
+    if (basalt::prefill::mmq::failed()) {
+        mmq_fail_at = std::chrono::steady_clock::now();
+        return false;
+    }
     basalt::prefill::mmq::quantize(x, (const int32_t*) st.mmq_ids, st.mmq_xq, (int) tg, N, N,
                                    n_entries, (void*) S);
-    if (cudaGetLastError() != cudaSuccess) return false;
+    if (basalt::prefill::mmq::failed() || cudaGetLastError() != cudaSuccess) {
+        mmq_fail_at = std::chrono::steady_clock::now();
+        return false;
+    }
     GPU_CHECK(cudaMemsetAsync((uint8_t*) st.mmq_gu + 16 * gu_slot, 0, slack, S));
     GPU_CHECK(cudaMemsetAsync((uint8_t*) st.mmq_d + 16 * d_slot, 0, slack, S));
     const int strides_ok = 1;
@@ -2703,10 +2748,19 @@ bool sm89_gpu_mmq_experts(uint32_t tg, const uint8_t* bg, uint64_t sg,
                               (size_t) n_entries * (size_t) N * sizeof(float),
                               cudaMemcpyDeviceToHost, S));
     GPU_CHECK(cudaStreamSynchronize(S));
+    if (basalt::prefill::mmq::failed()) {
+        mmq_fail_at = std::chrono::steady_clock::now();
+        return false;
+    }
     for (int64_t s = 0; s < n_entries; ++s) {
         const int64_t entry = order[(size_t) s];
         std::memcpy(y_down + (size_t) entry * N, (const float*) st.pybuf + (size_t) s * N,
                     (size_t) N * sizeof(float));
+    }
+    } catch (...) {
+        mmq_fail_at = std::chrono::steady_clock::now();
+        (void) cudaGetLastError();
+        return false;
     }
     return true;
 }
