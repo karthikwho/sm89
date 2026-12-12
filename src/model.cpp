@@ -411,6 +411,10 @@ struct AttnRuntime {
     float tail[3][128] = {};
     float dead[128] = {};
     bool dead_set = false;
+    // Cells [0, kv_upto) are resident in the GPU KV cache. step_batch
+    // uploads any missing prefix before GPU attention (sequential
+    // prefill never touches the GPU cache); reset/restore zero it.
+    int64_t kv_upto = 0;
 };
 
 
@@ -1134,6 +1138,7 @@ void Model::reset() {
         std::memset(a.tail, 0, sizeof(a.tail));
         std::memset(a.dead, 0, sizeof(a.dead));
         a.dead_set = false;
+        a.kv_upto = 0;
     }
     std::fill(st.ple_hist.begin(), st.ple_hist.end(), 0.0f);
     st.seq.clear();
@@ -1142,6 +1147,7 @@ void Model::reset() {
     st.mtp_attn.kcache.clear();
     st.mtp_attn.vcache.clear();
     st.mtp_attn.pooled.clear();
+    st.mtp_attn.kv_upto = 0;
     std::memset(st.mtp_attn.tail, 0, sizeof(st.mtp_attn.tail));
     std::memset(st.mtp_attn.dead, 0, sizeof(st.mtp_attn.dead));
     st.mtp_attn.dead_set = false;
@@ -1459,13 +1465,16 @@ uint32_t step_token(ModelImpl& st, const ModelConfig& cfg, uint32_t token) {
                         vq.assign((size_t) ncells * NKV * (HD / 32) * BKB, 0);
                         quantize_into(ar.kcache.data(), ncells, kq.data());
                         quantize_into(ar.vcache.data(), ncells, vq.data());
-                        sm89_gpu_kv_upload((int) l, 0, kq.data(), vq.data(), ncells, NKV, HD);
+                        if (sm89_gpu_kv_upload((int) l, 0, kq.data(), vq.data(), ncells, NKV, HD))
+                            ar.kv_upto = ncells;
                     } else {
                         kq.assign((size_t) NKV * (HD / 32) * BKB, 0);
                         vq.assign((size_t) NKV * (HD / 32) * BKB, 0);
                         quantize_into(st.kcur.data(), 1, kq.data());
                         quantize_into(st.vcur.data(), 1, vq.data());
-                        sm89_gpu_kv_upload((int) l, pos, kq.data(), vq.data(), 1, NKV, HD);
+                        if (sm89_gpu_kv_upload((int) l, pos, kq.data(), vq.data(), 1, NKV, HD) &&
+                            ar.kv_upto == pos)
+                            ar.kv_upto = pos + 1;
                     }
                 }
             }
@@ -1894,6 +1903,7 @@ void restore_snapshot(ModelImpl& st, const StateSnapshot& s) {
         std::memcpy(st.attn[i].tail, s.attn[i].tail, sizeof(s.attn[i].tail));
         std::memcpy(st.attn[i].dead, s.attn[i].dead, sizeof(s.attn[i].dead));
         st.attn[i].dead_set = s.attn[i].dead_set;
+        st.attn[i].kv_upto = 0;  // device cells past the restored prefix may be stale
     }
     st.seq = s.seq;
     st.pos = s.pos;
@@ -1991,6 +2001,10 @@ void commit_replay(ModelImpl& st, const ModelConfig& cfg, StateSnapshot& snap,
             std::memcpy(st.attn[i].tail, ap.tail, sizeof(ap.tail));
             std::memcpy(st.attn[i].dead, ap.dead, sizeof(ap.dead));
             st.attn[i].dead_set = ap.dead_set;
+            const int64_t cell_elems = cfg.head_count_kv * cfg.head_dim;
+            if (cell_elems > 0)
+                st.attn[i].kv_upto =
+                    std::min(st.attn[i].kv_upto, (int64_t) (ap.klen / (size_t) cell_elems));
         }
     }
     st.seq.resize(snap.seq.size());
@@ -2076,6 +2090,9 @@ std::vector<uint32_t> step_batch(ModelImpl& st, const ModelConfig& cfg, const ui
     std::vector<float> ple_emb, ple_key_raw_all, ple_val_all, ple_keyn_all, ple_query_all,
         ple_gated_all, ple_normd_all, ple_act_all;
     std::vector<float> qkvz_all, ba_all, y_all;
+    // KV quantize staging must outlive the async uploads (block-scoped
+    // buffers freed before attention launches corrupted device KV).
+    std::vector<uint8_t> kv_kq, kv_vq;
     std::vector<float> idx_raw_all, k_all, v_all, q_all, iq_all, attn_out_all, attn_gated_all;
     std::vector<float> logits256_all, egate_all, eup_all, edown_all, sgate_all, sup_all, sdown_all;
     std::vector<int32_t> ids_all((size_t) B * kk);
@@ -2503,9 +2520,18 @@ std::vector<uint32_t> step_batch(ModelImpl& st, const ModelConfig& cfg, const ui
                     const int64_t nblk = NKV * (HD / 32);
                     const bool kv_q4 = gpu_kv_q4_host();
                     const int64_t BKB = kv_q4 ? 18 : 34;
-                    std::vector<uint8_t> kq((size_t) B * nblk * BKB), vq((size_t) B * nblk * BKB);
+                    // Upload every cell not yet resident: sequential
+                    // prefill/decode never populates the GPU KV cache,
+                    // so the chunk alone is not enough.
+                    const int64_t cells_total = pos0 + B;
+                    const int64_t from = std::min(ar.kv_upto, pos0);
+                    const int64_t n_up = cells_total - from;
+                    kv_kq.assign((size_t) n_up * nblk * BKB, 0);
+                    kv_vq.assign((size_t) n_up * nblk * BKB, 0);
+                    std::vector<uint8_t>& kq = kv_kq;
+                    std::vector<uint8_t>& vq = kv_vq;
                     auto quantize_rows = [&](const float* src, std::vector<uint8_t>& dst) {
-                        kernels::parallel_for_chunks(B * nblk, (int64_t) B * nblk * 32,
+                        kernels::parallel_for_chunks(n_up * nblk, (int64_t) n_up * nblk * 32,
                                                      [&](int64_t i0, int64_t i1) {
                             for (int64_t idx = i0; idx < i1; ++idx) {
                                 const int64_t b = idx / nblk;
@@ -2543,9 +2569,10 @@ std::vector<uint32_t> step_batch(ModelImpl& st, const ModelConfig& cfg, const ui
                             }
                         });
                     };
-                    quantize_rows(k_all.data(), kq);
-                    quantize_rows(v_all.data(), vq);
-                    kv_ok = sm89_gpu_kv_upload((int) l, pos0, kq.data(), vq.data(), B, NKV, HD);
+                    quantize_rows(ar.kcache.data() + (size_t) from * NKV * HD, kq);
+                    quantize_rows(ar.vcache.data() + (size_t) from * NKV * HD, vq);
+                    kv_ok = sm89_gpu_kv_upload((int) l, from, kq.data(), vq.data(), n_up, NKV, HD);
+                    if (kv_ok) ar.kv_upto = cells_total;
                 }
             }
             // Phase B1 (parallel over queries): indexer selection only.

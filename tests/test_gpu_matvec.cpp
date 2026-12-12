@@ -387,6 +387,82 @@ static void check_ssm_prep() {
     CHECK(wq < 1e-4 && wk < 1e-4 && wv < 1e-4, "gpu ssm_prep outputs within tol");
 }
 
+// GPU attention vs CPU reference on identical Q8_0 KV blocks (scale
+// 0.5, random int8 payloads): isolates the kernel from host quantize.
+static void check_attention() {
+    const int64_t B = 3, NH = 16, NKV = 2, HD = 256, width = 6;
+    const int64_t counts[3] = {5, 3, 6};
+    auto frand = [](int i) { return (float) (((i * 2654435761u) >> 8) % 1000) / 250.0f - 2.0f; };
+    std::vector<float> Q((size_t) B * NH * HD);
+    for (size_t i = 0; i < Q.size(); ++i) Q[i] = frand((int) i + 11);
+    const int64_t ncells = 8, nblk = NKV * (HD / 32), BKB = 34;
+    std::vector<uint8_t> KQ((size_t) ncells * nblk * BKB), VQ((size_t) ncells * nblk * BKB);
+    uint16_t half05 = 0x3800;
+    for (size_t c = 0; c < (size_t) ncells * (size_t) nblk; ++c) {
+        std::memcpy(KQ.data() + c * BKB, &half05, 2);
+        std::memcpy(VQ.data() + c * BKB, &half05, 2);
+        for (int i = 0; i < 32; ++i) {
+            KQ[c * BKB + 2 + i] = (uint8_t) (int8_t) (((int) (c * 7 + i * 13) % 61) - 30);
+            VQ[c * BKB + 2 + i] = (uint8_t) (int8_t) (((int) (c * 11 + i * 7) % 53) - 26);
+        }
+    }
+    auto deq = [](const uint8_t* blk, int i) {
+        return 0.5f * (float) ((const int8_t*) blk)[2 + (i & 31)];
+    };
+    std::vector<int32_t> sel((size_t) B * width), cnts((size_t) B);
+    int32_t sels[3][6] = {{0, 1, 2, 3, 4, 0}, {2, 0, 5, 0, 0, 0}, {7, 5, 3, 1, 0, 6}};
+    for (int64_t b = 0; b < B; ++b) {
+        cnts[(size_t) b] = (int32_t) counts[b];
+        for (int64_t j = 0; j < width; ++j) sel[(size_t) b * width + j] = sels[b][j];
+    }
+    // Layer slot 9 (fresh in this process).
+    if (!sm89_gpu_kv_upload(9, 0, KQ.data(), VQ.data(), ncells, NKV, HD)) {
+        std::printf("attention: kv upload unavailable, skipped\n");
+        CHECK(true, "gpu attention available-or-skipped");
+        return;
+    }
+    std::vector<float> out_gpu((size_t) B * NH * HD, 0.0f);
+    const bool ok = sm89_gpu_attention(9, Q.data(), B, NH, NKV, HD, sel.data(), cnts.data(),
+                                       width, out_gpu.data());
+    if (!ok) {
+        std::printf("attention: GPU path unavailable, skipped\n");
+        CHECK(true, "gpu attention available-or-skipped");
+        return;
+    }
+    const float scale = 1.0f / std::sqrt((float) HD);
+    double worst = 0.0;
+    for (int64_t b = 0; b < B; ++b) {
+        for (int64_t h = 0; h < NH; ++h) {
+            const int64_t kvh = h / (NH / NKV);
+            const float* qh = Q.data() + ((size_t) b * NH + h) * HD;
+            std::vector<float> sc((size_t) counts[b]);
+            float mx = -1e30f;
+            for (int64_t j = 0; j < counts[b]; ++j) {
+                const int cell = sels[b][j];
+                const uint8_t* krow = KQ.data() + (((size_t) cell * NKV + kvh) * (HD / 32)) * BKB;
+                float d = 0.0f;
+                for (int64_t i = 0; i < HD; ++i) d += qh[i] * deq(krow + (i / 32) * BKB, (int) i);
+                sc[(size_t) j] = d * scale;
+                mx = std::max(mx, sc[(size_t) j]);
+            }
+            double sum = 0.0;
+            for (auto& s : sc) { s = std::exp(s - mx); sum += s; }
+            for (int64_t i = 0; i < HD; ++i) {
+                double acc = 0.0;
+                for (int64_t j = 0; j < counts[b]; ++j) {
+                    const int cell = sels[b][j];
+                    const uint8_t* vrow = VQ.data() + (((size_t) cell * NKV + kvh) * (HD / 32)) * BKB;
+                    acc += (sc[(size_t) j] / sum) * deq(vrow + (i / 32) * BKB, (int) i);
+                }
+                const double dff = std::fabs(acc - out_gpu[((size_t) b * NH + h) * HD + i]);
+                if (dff > worst) worst = dff;
+            }
+        }
+    }
+    std::printf("attention: worst_abs_err=%.3g\n", worst);
+    CHECK(worst < 1e-3, "gpu attention vs cpu dequant reference");
+}
+
 int main() {
     setenv("SM89_GPU_EXPERTS_UPLOAD", "1", 1);
     // B=1 reference calls must reach the GPU impl (matvec single gate
@@ -417,6 +493,7 @@ int main() {
     setenv("SM89_LMHEAD_DP4A", "0", 1);
     check_delta();
     check_ssm_prep();
+    check_attention();
     std::printf("%d checks, %d failures\n", checks, failures);
     return failures == 0 ? 0 : 1;
 }
