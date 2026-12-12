@@ -262,9 +262,13 @@ static bool gpu_kv_q4_host() {
 }
 
 static int64_t gpu_attn_decode_minpos() {
+    // Default ON at pos>=4096 (streaming A/B at 6163-token context:
+    // 7.1 -> 14.8 tok/s sustained decode; short contexts keep CPU
+    // float attention, so Tier-A/spec paths are unaffected).
+    // SM89_GPU_ATTN_DECODE=0 disables (Tier-A harness forces this).
     static const int64_t v = [] {
         const char* e = std::getenv("SM89_GPU_ATTN_DECODE");
-        if (!(e && e[0] == '1')) return (int64_t) -1;
+        if (e && e[0] == '0') return (int64_t) -1;
         const char* m = std::getenv("SM89_GPU_ATTN_DECODE_MINPOS");
         return m ? (int64_t) std::atoll(m) : (int64_t) 4096;
     }();

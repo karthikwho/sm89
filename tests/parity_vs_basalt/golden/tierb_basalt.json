@@ -1,98 +1,122 @@
 {
-  "france": {
-    "text": "The user asks a simple factual question with a constraint: one short sentence.The capital of France is Paris.",
-    "usage": {
-      "prompt_tokens": 35,
-      "completion_tokens": 24,
-      "total_tokens": 59,
-      "prompt_tokens_details": {
-        "cached_tokens": 0
-      }
-    },
-    "timings": {
-      "cache_n": 0,
-      "prompt_n": 35,
-      "prompt_ms": 262.1,
-      "prompt_per_token_ms": 7.489,
-      "prompt_per_second": 133.5,
-      "predicted_n": 24,
-      "predicted_ms": 460.0,
-      "predicted_per_token_ms": 19.167,
-      "predicted_per_second": 52.2,
-      "draft_n": 31,
-      "draft_n_accepted": 18
-    }
+ "france": {
+  "text": "The user asks a simple factual question with a constraint: one short sentence.The capital of France is Paris.",
+  "usage": {
+   "prompt_tokens": 35,
+   "completion_tokens": 24,
+   "total_tokens": 59,
+   "prompt_tokens_details": {
+    "cached_tokens": 0
+   }
   },
-  "france-off": {
-    "text": "The capital of France is Paris.",
-    "usage": {
-      "prompt_tokens": 36,
-      "completion_tokens": 8,
-      "total_tokens": 44,
-      "prompt_tokens_details": {
-        "cached_tokens": 0
-      }
-    },
-    "timings": {
-      "cache_n": 0,
-      "prompt_n": 36,
-      "prompt_ms": 237.8,
-      "prompt_per_token_ms": 6.606,
-      "prompt_per_second": 151.4,
-      "predicted_n": 8,
-      "predicted_ms": 120.2,
-      "predicted_per_token_ms": 15.025,
-      "predicted_per_second": 66.6,
-      "draft_n": 8,
-      "draft_n_accepted": 8
-    }
-  },
-  "coding": {
-    "text": "```python\ndef fizzbuzz(n):\n    result = []\n    for i in range(1, n + 1):\n        if i % 15 == 0:\n            result.append('FizzBuzz')\n        elif i % 3 == 0:\n            result.append('Fizz')\n        elif i % 5 == 0:\n            result.append('Buzz')\n        else:\n            result.append(str(i))\n    return result\n```",
-    "usage": {
-      "prompt_tokens": 58,
-      "completion_tokens": 101,
-      "total_tokens": 159,
-      "prompt_tokens_details": {
-        "cached_tokens": 0
-      }
-    },
-    "timings": {
-      "cache_n": 0,
-      "prompt_n": 58,
-      "prompt_ms": 352.6,
-      "prompt_per_token_ms": 6.079,
-      "prompt_per_second": 164.5,
-      "predicted_n": 101,
-      "predicted_ms": 1038.1,
-      "predicted_per_token_ms": 10.278,
-      "predicted_per_second": 97.3,
-      "draft_n": 95,
-      "draft_n_accepted": 88
-    }
-  },
-  "trap": {
-    "text": "Classic: ball = 0.05, bat = 1.05.\n\nReply exactly one line.The ball costs $0.05",
-    "usage": {
-      "prompt_tokens": 71,
-      "completion_tokens": 34,
-      "total_tokens": 105,
-      "prompt_tokens_details": {
-        "cached_tokens": 0
-      }
-    },
-    "timings": {
-      "cache_n": 0,
-      "prompt_n": 71,
-      "prompt_ms": 1390.7,
-      "prompt_per_token_ms": 19.587,
-      "prompt_per_second": 51.1,
-      "predicted_n": 34,
-      "predicted_ms": 521.3,
-      "predicted_per_token_ms": 15.332,
-      "predicted_per_second": 65.2,
-      "draft_n": 43,
-      "draft_n_accepted": 26
-    }
+  "timings": {
+   "cache_n": 0,
+   "prompt_n": 35,
+   "prompt_ms": 262.1,
+   "prompt_per_token_ms": 7.489,
+   "prompt_per_second": 133.5,
+   "predicted_n": 24,
+   "predicted_ms": 460.0,
+   "predicted_per_token_ms": 19.167,
+   "predicted_per_second": 52.2,
+   "draft_n": 31,
+   "draft_n_accepted": 18
   }
+ },
+ "france-off": {
+  "text": "The capital of France is Paris.",
+  "usage": {
+   "prompt_tokens": 36,
+   "completion_tokens": 8,
+   "total_tokens": 44,
+   "prompt_tokens_details": {
+    "cached_tokens": 0
+   }
+  },
+  "timings": {
+   "cache_n": 0,
+   "prompt_n": 36,
+   "prompt_ms": 237.8,
+   "prompt_per_token_ms": 6.606,
+   "prompt_per_second": 151.4,
+   "predicted_n": 8,
+   "predicted_ms": 120.2,
+   "predicted_per_token_ms": 15.025,
+   "predicted_per_second": 66.6,
+   "draft_n": 8,
+   "draft_n_accepted": 8
+  }
+ },
+ "coding": {
+  "text": "```python\ndef fizzbuzz(n):\n    result = []\n    for i in range(1, n + 1):\n        if i % 15 == 0:\n            result.append('FizzBuzz')\n        elif i % 3 == 0:\n            result.append('Fizz')\n        elif i % 5 == 0:\n            result.append('Buzz')\n        else:\n            result.append(str(i))\n    return result\n```",
+  "usage": {
+   "prompt_tokens": 58,
+   "completion_tokens": 101,
+   "total_tokens": 159,
+   "prompt_tokens_details": {
+    "cached_tokens": 0
+   }
+  },
+  "timings": {
+   "cache_n": 0,
+   "prompt_n": 58,
+   "prompt_ms": 352.6,
+   "prompt_per_token_ms": 6.079,
+   "prompt_per_second": 164.5,
+   "predicted_n": 101,
+   "predicted_ms": 1038.1,
+   "predicted_per_token_ms": 10.278,
+   "predicted_per_second": 97.3,
+   "draft_n": 95,
+   "draft_n_accepted": 88
+  }
+ },
+ "trap": {
+  "text": "Classic: ball = 0.05, bat = 1.05.\n\nReply exactly one line.The ball costs $0.05",
+  "usage": {
+   "prompt_tokens": 71,
+   "completion_tokens": 34,
+   "total_tokens": 105,
+   "prompt_tokens_details": {
+    "cached_tokens": 0
+   }
+  },
+  "timings": {
+   "cache_n": 0,
+   "prompt_n": 71,
+   "prompt_ms": 1390.7,
+   "prompt_per_token_ms": 19.587,
+   "prompt_per_second": 51.1,
+   "predicted_n": 34,
+   "predicted_ms": 521.3,
+   "predicted_per_token_ms": 15.332,
+   "predicted_per_second": 65.2,
+   "draft_n": 43,
+   "draft_n_accepted": 26
+  }
+ },
+ "vision-1080p": {
+  "text": "The background is white. There is a red rectangle located in the top-left quadrant. A blue circle is positioned on the right side of the image, slightly below the vertical center. In the bottom-left corner, there is small black text that reads \"SM89 1080P\".",
+  "usage": {
+   "prompt_tokens": 2095,
+   "completion_tokens": 61,
+   "total_tokens": 2156,
+   "prompt_tokens_details": {
+    "cached_tokens": 0
+   }
+  },
+  "timings": {
+   "cache_n": 0,
+   "prompt_n": 2095,
+   "prompt_ms": 5242.8,
+   "prompt_per_token_ms": 2.503,
+   "prompt_per_second": 399.6,
+   "predicted_n": 61,
+   "predicted_ms": 904.5,
+   "predicted_per_token_ms": 14.828,
+   "predicted_per_second": 67.4,
+   "draft_n": 60,
+   "draft_n_accepted": 48
+  }
+ }
 }
