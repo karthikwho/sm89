@@ -2009,6 +2009,24 @@ std::vector<uint32_t> step_batch(ModelImpl& st, const ModelConfig& cfg, const ui
     const int64_t kk = cfg.expert_used;
     const float eps = (float) st.eps;
     const int64_t pos0 = st.pos;
+    // SM89_TIMING batched-section buckets: 0 other, 1 ple, 2 ssm_prep,
+    // 3 delta, 4 attn, 5 ffn (prefill/verify profiling).
+    static const bool batch_timing = [] {
+        const char* e = std::getenv("SM89_TIMING");
+        return e && e[0] == '1';
+    }();
+    using bclk = std::chrono::steady_clock;
+    static thread_local double bacc[6] = {};
+    static thread_local int64_t bcalls = 0;
+    auto blast = bclk::now();
+    int bcur = 0;
+    auto bsw = [&](int nb) {
+        if (!batch_timing) return;
+        const auto now = bclk::now();
+        bacc[bcur] += std::chrono::duration<double, std::milli>(now - blast).count();
+        blast = now;
+        bcur = nb;
+    };
     kernels::RopeSpec rope;
     rope.dim = cfg.rope_dim;
     for (int i = 0; i < 4; ++i) rope.sections[i] = cfg.rope_sections[i];
@@ -2057,6 +2075,7 @@ std::vector<uint32_t> step_batch(ModelImpl& st, const ModelConfig& cfg, const ui
     std::vector<float> final_mixed_all((size_t) B * N), logits_all((size_t) B * st.vocab);
 
     for (int64_t l = 0; l < cfg.block_count; ++l) {
+        bsw(1);
         LayerW& w = st.layers[(size_t) l];
 
         if (st.ple_enabled && l == st.ple_layer) {
@@ -2151,9 +2170,11 @@ std::vector<uint32_t> step_batch(ModelImpl& st, const ModelConfig& cfg, const ui
             }
         }
 
+        bsw(0);
         hc_read_batch(st, R.data(), w.hc_attn_norm, w.hc_attn_down_inject, w.hc_attn_up, N, HCD, LR,
                       true, B, mixed.data(), inject.data());
 
+        bsw(2);
         if (cfg.recurrent_layers[(size_t) l]) {
             qkvz_all.assign((size_t) B * (st.ssm_channels + st.ssm_val), 0.0f);
             ba_all.assign((size_t) B * 2 * st.ssm_v, 0.0f);
@@ -2284,6 +2305,7 @@ std::vector<uint32_t> step_batch(ModelImpl& st, const ModelConfig& cfg, const ui
                     }
                 }
             }
+            bsw(3);
             if (gpu_batch) {
                 std::vector<float> o_all((size_t) B * st.ssm_v * st.ssm_state);
                 const bool bok = sm89_gpu_delta_batch(
@@ -2349,8 +2371,10 @@ std::vector<uint32_t> step_batch(ModelImpl& st, const ModelConfig& cfg, const ui
                 }
                 pos_snaps->scratch_conv[(size_t) l] = std::move(scratch_conv);
             }
+            bsw(0);
             mvb(w.ssm_out, y_all.data(), block_out.data());
         } else {
+            bsw(4);
             AttnRuntime& ar = st.attn[(size_t) l];
             const int64_t block = cfg.compress_ratios[(size_t) l] > 0 ? cfg.compress_ratios[(size_t) l] : 4;
             idx_raw_all.assign((size_t) B * st.idx_dim, 0.0f);
@@ -2591,12 +2615,14 @@ std::vector<uint32_t> step_batch(ModelImpl& st, const ModelConfig& cfg, const ui
             mvb(w.attn_output, attn_out_all.data(), block_out.data());
         }
 
+        bsw(0);
         kernels::parallel_for_chunks(B, (int64_t) (B * N), [&](int64_t b0, int64_t b1) {
             for (int64_t b = b0; b < b1; ++b)
                 hc_combine(R.data() + (size_t) b * HCD, block_out.data() + (size_t) b * N,
                            inject.data() + (size_t) b * HC, N, HC);
         });
 
+        bsw(5);
         hc_read_batch(st, R.data(), w.hc_ffn_norm, w.hc_ffn_down_inject, w.hc_ffn_up, N, HCD, LR,
                       true, B, mixed.data(), inject.data());
 
@@ -2749,6 +2775,7 @@ std::vector<uint32_t> step_batch(ModelImpl& st, const ModelConfig& cfg, const ui
             }
         }
 
+        bsw(0);
         kernels::parallel_for_chunks(B, (int64_t) (B * N), [&](int64_t b0, int64_t b1) {
             for (int64_t b = b0; b < b1; ++b)
                 hc_combine(R.data() + (size_t) b * HCD, block_out.data() + (size_t) b * N,
@@ -2795,6 +2822,13 @@ std::vector<uint32_t> step_batch(ModelImpl& st, const ModelConfig& cfg, const ui
         st.pos = pos0 + B;
     }
     // pos_snaps: commit_replay appends kept tokens + advances pos.
+    bsw(0);
+    if (batch_timing && (++bcalls % 16) == 0) {
+        std::fprintf(stderr,
+                     "sm89-batch-timing calls=%lld other=%.1f ple=%.1f ssmprep=%.1f delta=%.1f attn=%.1f ffn=%.1f ms\n",
+                     (long long) bcalls, bacc[0], bacc[1], bacc[2], bacc[3], bacc[4], bacc[5]);
+        for (double& v : bacc) v = 0.0;
+    }
     return preds;
 }
 
