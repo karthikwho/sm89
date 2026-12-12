@@ -246,7 +246,7 @@ static bool adapt_pin_wanted() {
 struct ModelImpl;
 // Defined after ModelImpl (below); promotes hottest (layer,expert) pairs
 // into the VRAM expert cache periodically when SM89_ADAPT_PIN=1.
-static void maybe_adapt_pin(ModelImpl& st, const ModelConfig& cfg);
+static void maybe_adapt_pin(ModelImpl& st, const ModelConfig& cfg, bool force = false);
 
 // GPU decode attention gate: -1 = off, else min position (env
 // SM89_GPU_ATTN_DECODE=1 enables, SM89_GPU_ATTN_DECODE_MINPOS overrides
@@ -453,15 +453,17 @@ struct ModelImpl {
     std::vector<float> block_scores;
     // Adaptive expert pinning (SM89_ADAPT_PIN): pick counts + held flags,
     // sized [block_count * expert_count] in load.
-    std::vector<int32_t> pin_counts;
+    std::vector<float> pin_counts;  // decayed pick counts (adaptive tiers)
     std::vector<char> pin_held;
     int64_t pin_tokens = 0;
 };
 
-// Periodically promote the hottest (layer,expert) pairs (by pick counts
-// accumulated in step_token/step_batch) into the VRAM expert cache.
-// Called once per sequential token; no-op unless SM89_ADAPT_PIN=1.
-static void maybe_adapt_pin(ModelImpl& st, const ModelConfig& cfg) {
+// Periodically promote the hottest (layer,expert) pairs (by decayed
+// pick counts from step_token/step_batch) into the VRAM expert cache.
+// Called once per sequential token; force=true runs a prompt-seeded pass
+// right after prefill (Basalt tiers.cpp pattern: prior usage decays hard,
+// prompt routing dominates). No-op unless SM89_ADAPT_PIN is on.
+static void maybe_adapt_pin(ModelImpl& st, const ModelConfig& cfg, bool force) {
     if (!adapt_pin_wanted() || st.pin_counts.empty()) return;
     static const int64_t every = [] {
         const char* e = std::getenv("SM89_ADAPT_PIN_EVERY");
@@ -471,7 +473,9 @@ static void maybe_adapt_pin(ModelImpl& st, const ModelConfig& cfg) {
         const char* e = std::getenv("SM89_ADAPT_PIN_N");
         return e ? std::atoll(e) : (int64_t) 1200;
     }();
-    if (every <= 0 || (++st.pin_tokens % every) != 0) return;
+    if (!force && (every <= 0 || (++st.pin_tokens % every) != 0)) return;
+    const float decay = force ? 0.3f : 0.85f;
+    for (auto& c : st.pin_counts) c *= decay;
     const int64_t ec = cfg.expert_count;
     const int64_t total = (int64_t) st.pin_counts.size();
     const int64_t want = std::min(budget, total);
@@ -1604,7 +1608,7 @@ uint32_t step_token(ModelImpl& st, const ModelConfig& cfg, uint32_t token) {
             double wsum = 0.0;
             for (int64_t i = 0; i < kk; ++i) wsum += (double) wts[i];
             if (adapt_pin_wanted() && !st.pin_counts.empty()) {
-                int32_t* pc = st.pin_counts.data() + (size_t) l * (size_t) cfg.expert_count;
+                float* pc = st.pin_counts.data() + (size_t) l * (size_t) cfg.expert_count;
                 for (int64_t i = 0; i < kk; ++i) pc[ids[i]]++;
             }
             const double wsc = std::max(wsum, 6.103515625e-05);  // 2^-14
@@ -2647,7 +2651,7 @@ std::vector<uint32_t> step_batch(ModelImpl& st, const ModelConfig& cfg, const ui
                 }
             });
             if (adapt_pin_wanted() && !st.pin_counts.empty()) {
-                int32_t* pc = st.pin_counts.data() + (size_t) l * (size_t) cfg.expert_count;
+                float* pc = st.pin_counts.data() + (size_t) l * (size_t) cfg.expert_count;
                 for (int64_t b = 0; b < B; ++b) {
                     const int32_t* ids_b = ids_all.data() + (size_t) b * (size_t) kk;
                     for (int64_t i = 0; i < kk; ++i) pc[ids_b[i]]++;
@@ -3184,6 +3188,7 @@ std::vector<uint32_t> Model::generate(const std::vector<uint32_t>& prompt, int m
             }
         }
     }
+    maybe_adapt_pin(st, cfg_, true);  // prompt-seeded tier placement
     std::vector<uint32_t> out;
     out.reserve((size_t) max_new);
     static const int64_t spec_d = [] {
