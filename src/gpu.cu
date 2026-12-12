@@ -749,6 +749,8 @@ struct GpuState {
     size_t ssm_elems[128] = {};
     void* auxbuf = nullptr;  // packed delta-step inputs
     size_t auxcap = 0;
+    void* ch_g = nullptr;   size_t ch_gcap = 0;  // expert-chain gate acts
+    void* ch_u = nullptr;   size_t ch_ucap = 0;  // expert-chain up acts
     // hc_read chain device buffers.
     void* hc_xn = nullptr;  size_t hc_xncap = 0;
     void* hc_lo = nullptr;  size_t hc_locap = 0;
@@ -1747,6 +1749,117 @@ static bool experts_matvec_gpu_impl(uint32_t type, const uint8_t* base,
         P.bytes += (uint64_t)(total_rows * rb);
         P.d2h_ms += std::chrono::duration<double, std::milli>(clk::now() - t0).count();
     }
+    return true;
+}
+
+__global__ void silu_mul_kernel(float* __restrict__ g, const float* __restrict__ u,
+                                int64_t n) {
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n;
+         i += (int64_t) blockDim.x * gridDim.x) {
+        const float gv = g[i];
+        g[i] = (gv / (1.0f + expf(-gv))) * u[i];
+    }
+}
+
+// Fused gate+up+silu+down expert chain: one x upload, one pointer-array
+// upload, four launches, one sync. All-or-nothing residency check.
+bool sm89_gpu_experts_chain(uint32_t tg, const uint8_t* bg, uint64_t sg,
+                            uint32_t tu, const uint8_t* bu, uint64_t su,
+                            uint32_t td, const uint8_t* bd, uint64_t sd,
+                            const int32_t* ids, int64_t n_exp, int64_t ffn,
+                            int64_t N, const float* x, float* y_down,
+                            bool upload_misses) {
+    GpuState& st = state();
+    if (!st.ok || n_exp <= 0 || n_exp > 16384 || ffn <= 0 || N <= 0 || x == nullptr ||
+        y_down == nullptr)
+        return false;
+    const int rb_g = row_bytes_for(tg, N);
+    const int rb_u = row_bytes_for(tu, N);
+    const int rb_d = row_bytes_for(td, ffn);
+    if (rb_g <= 0 || rb_u <= 0 || rb_d <= 0) return false;
+    if ((tg != 12 && tg != 13 && tg != 23) || (tu != 12 && tu != 13 && tu != 23) ||
+        (td != 12 && td != 13 && td != 23))
+        return false;
+    const size_t bytes_g = (size_t) ffn * (size_t) rb_g;
+    const size_t bytes_u = (size_t) ffn * (size_t) rb_u;
+    const size_t bytes_d = (size_t) N * (size_t) rb_d;
+    if (!upload_misses) {
+        for (int64_t i = 0; i < n_exp; ++i) {
+            if (!peek_resident(bg + (size_t) ids[i] * (size_t) sg, bytes_g, tg) ||
+                !peek_resident(bu + (size_t) ids[i] * (size_t) su, bytes_u, tu) ||
+                !peek_resident(bd + (size_t) ids[i] * (size_t) sd, bytes_d, td))
+                return false;
+        }
+    }
+    std::vector<void*> host_ptrs((size_t) 3 * (size_t) n_exp);
+    for (int64_t i = 0; i < n_exp; ++i) {
+        if (!upload(bg + (size_t) ids[i] * (size_t) sg, bytes_g, tg, true,
+                    &host_ptrs[(size_t) i]) ||
+            !upload(bu + (size_t) ids[i] * (size_t) su, bytes_u, tu, true,
+                    &host_ptrs[(size_t) n_exp + (size_t) i]) ||
+            !upload(bd + (size_t) ids[i] * (size_t) sd, bytes_d, td, true,
+                    &host_ptrs[(size_t) 2 * (size_t) n_exp + (size_t) i]))
+            return false;
+    }
+    const int64_t gate_elems = n_exp * ffn;
+    const int64_t down_elems = n_exp * N;
+    if (!ensure_buffer(&st.pbuf, &st.pcap, (size_t) 3 * (size_t) n_exp * sizeof(void*)) ||
+        !ensure_buffer(&st.xbuf, &st.xcap, (size_t) N * sizeof(float)) ||
+        !ensure_buffer(&st.ybuf, &st.ycap, (size_t) down_elems * sizeof(float)) ||
+        !ensure_buffer(&st.ch_g, &st.ch_gcap, (size_t) gate_elems * sizeof(float)) ||
+        !ensure_buffer(&st.ch_u, &st.ch_ucap, (size_t) gate_elems * sizeof(float)))
+        return false;
+    const size_t pin_py = std::max((size_t) down_elems * sizeof(float),
+                                   (size_t) 3 * (size_t) n_exp * sizeof(void*));
+    if (!ensure_pinned(&st.pxbuf, &st.pxcap, (size_t) N * sizeof(float)) ||
+        !ensure_pinned(&st.pybuf, &st.pycap, pin_py))
+        return false;
+    std::memcpy(st.pxbuf, x, (size_t) N * sizeof(float));
+    GPU_CHECK(cudaMemcpyAsync(st.xbuf, st.pxbuf, (size_t) N * sizeof(float),
+                              cudaMemcpyHostToDevice, 0));
+    std::memcpy(st.pybuf, host_ptrs.data(),
+                (size_t) 3 * (size_t) n_exp * sizeof(void*));
+    GPU_CHECK(cudaMemcpyAsync(st.pbuf, st.pybuf,
+                              (size_t) 3 * (size_t) n_exp * sizeof(void*),
+                              cudaMemcpyHostToDevice, 0));
+    auto launch_grouped = [&](uint32_t type, int64_t ptr_off, const float* xd,
+                              float* yd, int64_t rows_per, int64_t cols,
+                              int64_t total_rows) -> bool {
+        const int rb = row_bytes_for(type, cols);
+        if (rb <= 0) return false;
+        const int grid = (int) ((total_rows + 7) / 8);
+        const uint8_t* const* ptrs =
+            (const uint8_t* const*) st.pbuf + (size_t) ptr_off;
+        if (type == 23) {
+            matvec_grouped_kernel<23><<<grid, 256>>>(ptrs, xd, yd, (int) rows_per,
+                                                     (int) cols, rb, (int) total_rows, 0, 1,
+                                                     nullptr);
+        } else if (type == 13) {
+            matvec_grouped_kernel<13><<<grid, 256>>>(ptrs, xd, yd, (int) rows_per,
+                                                     (int) cols, rb, (int) total_rows, 0, 1,
+                                                     nullptr);
+        } else {
+            matvec_grouped_kernel<12><<<grid, 256>>>(ptrs, xd, yd, (int) rows_per,
+                                                     (int) cols, rb, (int) total_rows, 0, 1,
+                                                     nullptr);
+        }
+        return cudaGetLastError() == cudaSuccess;
+    };
+    if (!launch_grouped(tg, 0, (const float*) st.xbuf, (float*) st.ch_g, ffn, N,
+                        gate_elems) ||
+        !launch_grouped(tu, n_exp, (const float*) st.xbuf, (float*) st.ch_u, ffn, N,
+                        gate_elems))
+        return false;
+    silu_mul_kernel<<<(unsigned) ((gate_elems + 255) / 256), 256>>>(
+        (float*) st.ch_g, (const float*) st.ch_u, gate_elems);
+    if (cudaGetLastError() != cudaSuccess) return false;
+    if (!launch_grouped(td, 2 * n_exp, (const float*) st.ch_g, (float*) st.ybuf, N,
+                        ffn, down_elems))
+        return false;
+    GPU_CHECK(cudaMemcpyAsync(st.pybuf, st.ybuf, (size_t) down_elems * sizeof(float),
+                              cudaMemcpyDeviceToHost, 0));
+    GPU_CHECK(cudaStreamSynchronize(0));
+    std::memcpy(y_down, st.pybuf, (size_t) down_elems * sizeof(float));
     return true;
 }
 

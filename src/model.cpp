@@ -1591,15 +1591,23 @@ uint32_t step_token(ModelImpl& st, const ModelConfig& cfg, uint32_t token) {
                 const uint64_t ustride = (uint64_t) rows_per * (uint64_t) row_bytes(w.ffn_up_exps.type, N);
                 const uint64_t dstride = (uint64_t) w.ffn_down_exps.rows() * (uint64_t) row_bytes(w.ffn_down_exps.type, ffn);
                 grouped = kkg > 0 &&
-                          kernels::experts_matvec(w.ffn_gate_exps.type, w.ffn_gate_exps.data, gstride,
-                                                  ids32, kkg, ffn, N, st.mixed.data(), 0, st.egate_all.data()) &&
-                          kernels::experts_matvec(w.ffn_up_exps.type, w.ffn_up_exps.data, ustride,
-                                                  ids32, kkg, ffn, N, st.mixed.data(), 0, st.eup_all.data());
-                if (grouped) {
-                    kernels::silu_mul(st.egate_all.data(), st.eup_all.data(), kkg * ffn);
-                    grouped = kernels::experts_matvec(w.ffn_down_exps.type, w.ffn_down_exps.data, dstride,
-                                                      ids32, kkg, N, ffn, st.egate_all.data(), ffn,
-                                                      st.edown_all.data());
+                          kernels::experts_chain(w.ffn_gate_exps.type, w.ffn_gate_exps.data, gstride,
+                                                 w.ffn_up_exps.type, w.ffn_up_exps.data, ustride,
+                                                 w.ffn_down_exps.type, w.ffn_down_exps.data, dstride,
+                                                 ids32, kkg, ffn, N, st.mixed.data(),
+                                                 st.edown_all.data());
+                if (!grouped) {
+                    grouped = kkg > 0 &&
+                              kernels::experts_matvec(w.ffn_gate_exps.type, w.ffn_gate_exps.data, gstride,
+                                                      ids32, kkg, ffn, N, st.mixed.data(), 0, st.egate_all.data()) &&
+                              kernels::experts_matvec(w.ffn_up_exps.type, w.ffn_up_exps.data, ustride,
+                                                      ids32, kkg, ffn, N, st.mixed.data(), 0, st.eup_all.data());
+                    if (grouped) {
+                        kernels::silu_mul(st.egate_all.data(), st.eup_all.data(), kkg * ffn);
+                        grouped = kernels::experts_matvec(w.ffn_down_exps.type, w.ffn_down_exps.data, dstride,
+                                                          ids32, kkg, N, ffn, st.egate_all.data(), ffn,
+                                                          st.edown_all.data());
+                    }
                 }
                 if (grouped) {
                     for (int64_t i = 0; i < kkg; ++i) {

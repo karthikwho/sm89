@@ -51,6 +51,14 @@ bool sm89_gpu_experts_matvec(uint32_t type, const uint8_t* base,
 bool sm89_gpu_router(uint32_t type, const uint8_t* w, int64_t rows, int64_t cols,
                      const float* x, int64_t kk, int32_t* ids_out, float* wts_out);
 
+// Fused expert chain (gate+up+silu+down, one sync; see kernels.hpp).
+bool sm89_gpu_experts_chain(uint32_t tg, const uint8_t* bg, uint64_t sg,
+                            uint32_t tu, const uint8_t* bu, uint64_t su,
+                            uint32_t td, const uint8_t* bd, uint64_t sd,
+                            const int32_t* ids, int64_t n_exp, int64_t ffn,
+                            int64_t N, const float* x, float* y_down,
+                            bool upload_misses);
+
 // GPU-resident KV cache (Q8_0 blocks: {f16 scale, int8[32]} per 32-elem
 // chunk) for step_batch attention. kv_upload appends n_rows cells starting
 // at cell0 for one attention layer; buffers grow to a cell cap (env
