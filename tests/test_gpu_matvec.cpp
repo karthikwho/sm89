@@ -254,27 +254,45 @@ static void check_delta() {
 // Basalt MMVQ row-invariance: a B=4 multi-column call must be bitwise
 // equal to B=1 calls per column (exact layout). Requires SM89_MMVQ=1
 // (set here); without GPU it compares CPU batch vs CPU single (also equal).
-static void check_mmvq_invariance() {
-    const int64_t rows = 512, cols = 2048;
-    const size_t row_bytes = 34 * 64;
+static void check_mmvq_invariance(uint32_t type, int64_t rows, int64_t cols, size_t row_bytes,
+                                  const char* label) {
     std::vector<uint8_t> w((size_t) rows * row_bytes);
     for (auto& b : w) b = rnd8();
     for (int64_t r = 0; r < rows; ++r) {
         uint8_t* row = w.data() + (size_t) r * row_bytes;
-        for (int64_t b = 0; b < cols / 32; ++b) {
-            uint16_t d = 0x3800;
-            std::memcpy(row + b * 34, &d, 2);
+        if (type == 8) {
+            for (int64_t b = 0; b < cols / 32; ++b) {
+                uint16_t d = 0x3800;
+                std::memcpy(row + b * 34, &d, 2);
+            }
+        } else if (type == 14) {
+            for (int64_t b = 0; b < cols / 256; ++b) {
+                uint16_t d = 0x3800;
+                std::memcpy(row + b * 210 + 208, &d, 2);
+                for (int i = 0; i < 16; ++i) {
+                    int8_t* sc = (int8_t*) (row + b * 210 + 192 + i);
+                    *sc = (int8_t) (((int) *sc % 8 + 8) % 8 - 4);
+                }
+            }
+        } else if (type == 23) {
+            for (int64_t b = 0; b < cols / 256; ++b) {
+                uint16_t d = 0x3800;
+                std::memcpy(row + b * 136, &d, 2);
+                uint16_t sh = 0;
+                std::memcpy(row + b * 136 + 2, &sh, 2);
+                for (int i = 0; i < 4; ++i) row[b * 136 + 4 + i] = 0x22;
+            }
         }
     }
     const int64_t B = 4;
     std::vector<float> X((size_t) B * (size_t) cols);
     for (size_t i = 0; i < X.size(); ++i) X[i] = (float) (((int) i * 53) % 89 - 44) / 17.0f;
     std::vector<float> YB((size_t) B * (size_t) rows);
-    sm89::kernels::matvec_batch(w.data(), 8, rows, cols, X.data(), B, YB.data());
+    sm89::kernels::matvec_batch(w.data(), type, rows, cols, X.data(), B, YB.data());
     bool ok = true;
     for (int64_t j = 0; j < B; ++j) {
         std::vector<float> Y1((size_t) rows);
-        sm89::kernels::matvec_batch(w.data(), 8, rows, cols, X.data() + (size_t) j * cols, 1,
+        sm89::kernels::matvec_batch(w.data(), type, rows, cols, X.data() + (size_t) j * cols, 1,
                                     Y1.data());
         if (std::memcmp(YB.data() + (size_t) j * rows, Y1.data(),
                         (size_t) rows * sizeof(float)) != 0) {
@@ -290,12 +308,15 @@ static void check_mmvq_invariance() {
             break;
         }
     }
-    std::printf("MMVQ Q8_0 row-invariance B=4 vs B=1: %s\n", ok ? "OK" : "FAIL");
-    CHECK(ok, "mmvq row invariance");
+    std::printf("MMVQ %s row-invariance B=4 vs B=1: %s\n", label, ok ? "OK" : "FAIL");
+    CHECK(ok, label);
 }
 
 int main() {
     setenv("SM89_GPU_EXPERTS_UPLOAD", "1", 1);
+    // B=1 reference calls must reach the GPU impl (matvec single gate
+    // excludes type 23 by default) for the MMVQ invariance comparison.
+    setenv("SM89_GPU_EXPERTS_SINGLE", "1", 1);
     setenv("SM89_MMVQ", "1", 1);
     // Shapes cross the 1M-MAC GPU dispatch threshold.
     check_type(8, 64, 2048, 34 * 64, "Q8_0 gpu matvec");
@@ -306,7 +327,9 @@ int main() {
     check_type(13, 2048, 512, 176 * 2, "Q5_K expert-shape gpu matvec");
     check_batch(8, 64, 2048, 34 * 64, 4, "Q8_0 batch gpu matvec");
     setenv("SM89_MMVQ_B1", "1", 1);
-    check_mmvq_invariance();
+    check_mmvq_invariance(8, 512, 2048, 34 * 64, "Q8_0 mmvq row invariance");
+    check_mmvq_invariance(14, 512, 2048, 210 * 8, "Q6_K mmvq row invariance");
+    check_mmvq_invariance(23, 512, 2048, 136 * 8, "IQ4_XS mmvq row invariance");
     setenv("SM89_MMVQ_B1", "0", 1);
     check_batch(8, 260, 8192, 34 * 256, 3, "Q8_0 tall batch gpu matvec");
     check_batch(14, 64, 2048, 210 * 8, 4, "Q6_K batch gpu matvec");

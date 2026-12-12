@@ -1158,7 +1158,200 @@ __global__ void small_q80_kernel(const Q80Block* __restrict__ w,
     small_q80_body<SmallK, Stream, NCOLS>(w, x, y, n_in, n_out, int(blockIdx.x));
 }
 
+// ---- Q6_K / IQ4_XS multi-column traits + generic multi-body ----
+// Same adaptation source/license as the Q8_0 section above (Basalt
+// native_mmvq.cu MIT, llama.cpp ggml lineage). Exact layout only
+// (NW=WARPS, ROWS=1): every column bitwise equal to a single-column
+// call on the same q8_1 bytes.
+
+struct Q6KBlock {
+    uint8_t ql[128];
+    uint8_t qh[64];
+    int8_t scales[16];
+    half d;
+};
+struct IQ4XSBlock {
+    half d;
+    uint16_t scales_h;
+    uint8_t scales_l[4];
+    uint8_t qs[128];
+};
+static_assert(sizeof(Q6KBlock) == 210 && alignof(Q6KBlock) == 2 &&
+              offsetof(Q6KBlock, qh) == 128 && offsetof(Q6KBlock, scales) == 192 &&
+              offsetof(Q6KBlock, d) == 208);
+static_assert(sizeof(IQ4XSBlock) == 136 && alignof(IQ4XSBlock) == 2 &&
+              offsetof(IQ4XSBlock, scales_h) == 2 && offsetof(IQ4XSBlock, scales_l) == 4 &&
+              offsetof(IQ4XSBlock, qs) == 8);
+
+__device__ __align__(4) int8_t iq4nl_values[16] = {
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
+
+__device__ __forceinline__ int2 iq4_table_lookup(int q4) {
+    const uint32_t* table32 = reinterpret_cast<const uint32_t*>(iq4nl_values);
+    uint32_t tmp[2];
+    const uint32_t low_high_selection_indices = 0x32103210 | ((q4 & 0x88888888) >> 1);
+#pragma unroll
+    for (uint32_t i = 0; i < 2; ++i) {
+        const uint32_t shift = 16 * i;
+        const uint32_t low = __byte_perm(table32[0], table32[1], q4 >> shift);
+        const uint32_t high = __byte_perm(table32[2], table32[3], q4 >> shift);
+        tmp[i] = __byte_perm(low, high, low_high_selection_indices >> shift);
+    }
+    return make_int2(__byte_perm(tmp[0], tmp[1], 0x6420), __byte_perm(tmp[0], tmp[1], 0x7531));
+}
+
+__device__ __forceinline__ float q6_q8_dot_sc(int vl, int vh, const int* __restrict__ u,
+                                              const int (&sc)[2], float d,
+                                              const float* __restrict__ d8) {
+    float sumf = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const int vil = (vl >> (4 * i)) & 0x0f0f0f0f;
+        const int vih = ((vh >> (4 * i)) << 4) & 0x30303030;
+        const int vi = __vsubss4(vil | vih, 0x20202020);
+        sumf += d8[i] * (__dp4a(vi, u[i], 0) * sc[i]);
+    }
+    return d * sumf;
+}
+__device__ __forceinline__ float q6_q8_dot_impl(int vl, int vh, const int* __restrict__ u,
+                                                const int8_t* __restrict__ scales,
+                                                float d, const float* __restrict__ d8) {
+    const int sc[2] = {scales[0], scales[4]};
+    return q6_q8_dot_sc(vl, vh, u, sc, d, d8);
+}
+
+struct Q6KTraits {
+    using Block = Q6KBlock;
+    static constexpr int DIV = 256, T = 32, KBY = 8, BPI = WARPS * WARP / 32;
+    __device__ static int kqs(int tid) { return tid % 32; }
+    struct W { int vl, vh; float d; const int8_t* scales; int bq8_offset; };
+    __device__ static W load(const Block* __restrict__ w, int iqs) {
+        W r;
+        r.bq8_offset = 4 * (iqs / 16) + (iqs % 16) / 8;
+        const int scale_offset = 8 * (iqs / 16) + (iqs % 16) / 4;
+        const int vh_shift = 2 * ((iqs % 16) / 8);
+        r.vl = load_int_b2(w->ql, iqs);
+        r.vh = load_int_b2(w->qh, 8 * (iqs / 16) + iqs % 8) >> vh_shift;
+        r.scales = w->scales + scale_offset;
+        r.d = w->d;
+        return r;
+    }
+    __device__ static float apply(const W& r, const Q81Block* __restrict__ x, int iqs) {
+        int u[2];
+        float d8[2];
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            u[i] = reinterpret_cast<const int*>(x[r.bq8_offset + 2 * i].qs)[iqs % 8];
+            d8[i] = __low2float(x[r.bq8_offset + 2 * i].ds);
+        }
+        return q6_q8_dot_impl(r.vl, r.vh, u, r.scales, r.d, d8);
+    }
+};
+struct IQ4XSTraits {
+    using Block = IQ4XSBlock;
+    static constexpr int DIV = 256, T = 8, KBY = 8, BPI = 4 * WARPS * WARP / 32;
+    __device__ static int kqs(int tid) { return 4 * (tid % 8); }
+    struct W { int2 v[4]; int ls; float dw; };
+    __device__ static W load(const Block* __restrict__ w, int iqs) {
+        W r;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) r.v[j] = iq4_table_lookup(reinterpret_cast<const int*>(w->qs)[iqs + j]);
+        r.ls = ((w->scales_l[iqs / 8] >> (iqs & 0x04)) & 0x0f) | (((w->scales_h >> (iqs / 2)) & 0x03) << 4);
+        r.dw = __half2float(w->d);
+        return r;
+    }
+    __device__ static float apply(const W& r, const Q81Block* __restrict__ x, int iqs) {
+        int sumi = 0;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int u0 = reinterpret_cast<const int*>(x[iqs / 4].qs)[j];
+            const int u1 = reinterpret_cast<const int*>(x[iqs / 4].qs)[j + 4];
+            sumi = __dp4a(r.v[j].x, u0, sumi);
+            sumi = __dp4a(r.v[j].y, u1, sumi);
+        }
+        sumi *= r.ls - 32;
+        const float d = r.dw * __low2float(x[iqs / 4].ds);
+        return d * sumi;
+    }
+};
+
+// Generic exact multi-body: traits load() runs once per (row, block),
+// apply() per column. NW warps per block, ROWS rows per block.
+template<typename F, int NCOLS, int NW, int ROWS>
+__device__ __forceinline__ void mmvq_multi_body(const typename F::Block* __restrict__ w, const Q81Block* __restrict__ x,
+                                                float* __restrict__ y, int n_in, int n_out, int bx) {
+    constexpr int BPI = F::BPI * NW / WARPS;
+    const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
+    const int row0 = ROWS * bx;
+    const int blocks_per_row = n_in / F::DIV;
+    const int x_stride = n_in / Q8K;
+    float tmp[NCOLS][ROWS] = {};
+    for (int kbx = tid / F::T; kbx < blocks_per_row; kbx += BPI) {
+        const int kby = kbx * F::KBY;
+        const int kqs = F::kqs(tid);
+#pragma unroll
+        for (int i = 0; i < ROWS; ++i) {
+            if (row0 + i < n_out) {
+                const std::size_t block = std::size_t(row0 + i) * blocks_per_row + kbx;
+                const typename F::W wv = F::load(w + block, kqs);
+#pragma unroll
+                for (int j = 0; j < NCOLS; ++j)
+                    tmp[j][i] += F::apply(wv, x + std::size_t(j) * x_stride + kby, kqs);
+            }
+        }
+    }
+    __shared__ float partial[NW - 1 > 0 ? NW - 1 : 1][NCOLS][ROWS][WARP];
+    if (threadIdx.y > 0) {
+#pragma unroll
+        for (int j = 0; j < NCOLS; ++j)
+#pragma unroll
+            for (int i = 0; i < ROWS; ++i) partial[threadIdx.y - 1][j][i][threadIdx.x] = tmp[j][i];
+    }
+    __syncthreads();
+    if (threadIdx.y > 0) return;
+#pragma unroll
+    for (int j = 0; j < NCOLS; ++j) {
+#pragma unroll
+        for (int i = 0; i < ROWS; ++i) {
+#pragma unroll
+            for (int l = 0; l < NW - 1; ++l) tmp[j][i] += partial[l][j][i][threadIdx.x];
+            tmp[j][i] = warp_sum_xor(tmp[j][i]);
+            if (threadIdx.x == i && row0 + i < n_out) y[std::size_t(j) * n_out + row0 + i] = tmp[j][i];
+        }
+    }
+}
+
+template<typename F, int NCOLS, int NW, int ROWS>
+__launch_bounds__(NW * WARP, (ROWS <= 2 ? 4 : 1))
+__global__ void mmvq_multi_kernel(const typename F::Block* __restrict__ w,
+                                  const Q81Block* __restrict__ x,
+                                  float* __restrict__ y, int n_in, int n_out) {
+    mmvq_multi_body<F, NCOLS, NW, ROWS>(w, x, y, n_in, n_out, int(blockIdx.x));
+}
+
 }  // namespace mmvq_port
+
+// Host launcher for the generic exact multi-body (Q6_K/IQ4_XS traits).
+template<typename F>
+static bool launch_mmvq_multi(const void* dev_w, const void* xq, float* y, int cols,
+                              int rows, int64_t nbatch) {
+    const dim3 threads(32, 4);
+    const dim3 blocks((unsigned) rows);
+    const auto* w = (const typename F::Block*) dev_w;
+    const auto* x = (const mmvq_port::Q81Block*) xq;
+    switch (nbatch) {
+        case 1: mmvq_port::mmvq_multi_kernel<F, 1, 4, 1><<<blocks, threads>>>(w, x, y, cols, rows); break;
+        case 2: mmvq_port::mmvq_multi_kernel<F, 2, 4, 1><<<blocks, threads>>>(w, x, y, cols, rows); break;
+        case 3: mmvq_port::mmvq_multi_kernel<F, 3, 4, 1><<<blocks, threads>>>(w, x, y, cols, rows); break;
+        case 4: mmvq_port::mmvq_multi_kernel<F, 4, 4, 1><<<blocks, threads>>>(w, x, y, cols, rows); break;
+        case 5: mmvq_port::mmvq_multi_kernel<F, 5, 4, 1><<<blocks, threads>>>(w, x, y, cols, rows); break;
+        case 6: mmvq_port::mmvq_multi_kernel<F, 6, 4, 1><<<blocks, threads>>>(w, x, y, cols, rows); break;
+        case 7: mmvq_port::mmvq_multi_kernel<F, 7, 4, 1><<<blocks, threads>>>(w, x, y, cols, rows); break;
+        case 8: mmvq_port::mmvq_multi_kernel<F, 8, 4, 1><<<blocks, threads>>>(w, x, y, cols, rows); break;
+        default: return false;
+    }
+    return cudaGetLastError() == cudaSuccess;
+}
 
 static bool matvec_gpu_impl(uint32_t type, const uint8_t* w, int64_t rows, int64_t cols,
                             const float* x, float* y, int64_t nbatch) {
@@ -1166,7 +1359,9 @@ static bool matvec_gpu_impl(uint32_t type, const uint8_t* w, int64_t rows, int64
     if (!st.ok) return false;
     const int rb = row_bytes_for(type, cols);
     if (rb <= 0) return false;
-    if (nbatch > 1 && type != 8 && type != 14 && type != 12 && type != 13) return false;
+    if (nbatch > 1 && type != 8 && type != 14 && type != 12 && type != 13 &&
+        !(type == 23 && nbatch <= 8))
+        return false;
     using clk = std::chrono::steady_clock;
     const bool prof = prof_wanted();
     maybe_register_prof();
@@ -1211,6 +1406,25 @@ static bool matvec_gpu_impl(uint32_t type, const uint8_t* w, int64_t rows, int64
         }
         launched = (nbatch == 16 || nbatch == 32 || nbatch == 64);
     }
+    // MMVQ applicability for types 14/23 (type 8 has its own branch
+    // below): verify windows B=2..8, cols>=1024; B=1 only via env.
+    const bool mmvq_win = [&] {
+        const char* e = std::getenv("SM89_MMVQ");
+        if (e && e[0] == '0') return false;
+        const char* e1 = std::getenv("SM89_MMVQ_B1");
+        return (type == 14 || type == 23) &&
+               (nbatch >= 2 || (nbatch == 1 && e1 && e1[0] == '1')) && nbatch <= 8 &&
+               cols >= 1024 && cols % 256 == 0;
+    }();
+    auto mmvq_quantize = [&]() -> bool {
+        const size_t qbytes =
+            (size_t) nbatch * (size_t) (cols / 32) * sizeof(mmvq_port::Q81Block);
+        if (!ensure_buffer(&st.q81buf, &st.q81cap, qbytes)) return false;
+        const int n_total = (int) (cols * nbatch);
+        mmvq_port::quantize_q8_1_kernel<<<(unsigned) ((n_total + 255) / 256), 256>>>(
+            (const float*) st.xbuf, (mmvq_port::Q81Block*) st.q81buf, n_total);
+        return cudaGetLastError() == cudaSuccess;
+    };
     if (launched) {
         // fall through to copies below
     } else if (type == 8) {
@@ -1264,6 +1478,11 @@ static bool matvec_gpu_impl(uint32_t type, const uint8_t* w, int64_t rows, int64
                 (int)rows, (int)cols, rb, (int)nbatch);
         }
     } else if (type == 14) {
+        bool mmvq14 = false;
+        if (mmvq_win && mmvq_quantize())
+            mmvq14 = launch_mmvq_multi<mmvq_port::Q6KTraits>(
+                dev_w, st.q81buf, (float*) st.ybuf, (int) cols, (int) rows, nbatch);
+        if (!mmvq14) {
         // Env read per call (not cached): lm_head calls are ~ms-scale,
         // and tests toggle it at runtime.
         const bool lmhead_dp4a = [] {
@@ -1304,10 +1523,18 @@ static bool matvec_gpu_impl(uint32_t type, const uint8_t* w, int64_t rows, int64
                 (int)rows, (int)cols, rb, (int)nbatch);
         }
         }  // else (!dp4a_launched)
+        }  // if (!mmvq14)
     } else if (type == 23) {
-        matvec_iq4_xs_kernel<<<grid, warps_per_block * 32>>>(
-            (const uint8_t*)dev_w, (const float*)st.xbuf, (float*)st.ybuf,
-            (int)rows, (int)cols, rb);
+        bool mmvq23 = false;
+        if (mmvq_win && mmvq_quantize())
+            mmvq23 = launch_mmvq_multi<mmvq_port::IQ4XSTraits>(
+                dev_w, st.q81buf, (float*) st.ybuf, (int) cols, (int) rows, nbatch);
+        if (!mmvq23) {
+            if (nbatch != 1) return false;
+            matvec_iq4_xs_kernel<<<grid, warps_per_block * 32>>>(
+                (const uint8_t*)dev_w, (const float*)st.xbuf, (float*)st.ybuf,
+                (int)rows, (int)cols, rb);
+        }
     } else if (type == 13) {
         matvec_qk_kernel<<<grid, warps_per_block * 32>>>(
             (const uint8_t*)dev_w, (const float*)st.xbuf, (float*)st.ybuf,

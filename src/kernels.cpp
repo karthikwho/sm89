@@ -1302,7 +1302,7 @@ void matvec_batch(const uint8_t* w, uint32_t type, int64_t rows, int64_t cols,
             const char* e = std::getenv("SM89_GPU");
             return !(e && e[0] == '0');
         }();
-        if (gpu_on && (type == 8 || type == 14 || type == 12 || type == 13) &&
+        if (gpu_on && (type == 8 || type == 14 || type == 12 || type == 13 || type == 23) &&
             rows * cols >= (int64_t(1) << 20)) {
             if (sm89_gpu_matvec_batch(type, w, rows, cols, x_batch, n_batch, y_batch)) return;
         }
