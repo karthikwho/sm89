@@ -675,6 +675,10 @@ __global__ void matvec_grouped_kernel(const uint8_t* const* __restrict__ ptrs,
                 uint64_t qh64 = 0;
                 if constexpr (KIND == 13) __builtin_memcpy(&qh64, qh + (lane & 3) * 8, 8);
                 const float* xseg = xi + b * 256 + lane * 8;
+                // Sub-accumulate qv*x over the lane's 8 elems; scales are
+                // applied once per chunk (scv*sub - mnv*sum(x_chunk)).
+                // Warp-summing lane partials yields the segment totals.
+                float sub = 0.0f, xsum = 0.0f;
                 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
                     const uint32_t byte = (uint32_t) (packed >> (8 * i)) & 0xFFu;
@@ -683,8 +687,11 @@ __global__ void matvec_grouped_kernel(const uint8_t* const* __restrict__ ptrs,
                         const int bit = (int) ((qh64 >> (8 * i)) >> (2 * grp + half)) & 1;
                         qv += bit ? 16 : 0;
                     }
-                    acc = fmaf(scv * (float) qv - mnv, __ldg(xseg + i), acc);
+                    const float xv = __ldg(xseg + i);
+                    sub = fmaf((float) qv, xv, sub);
+                    xsum += xv;
                 }
+                acc += scv * sub - mnv * xsum;
             }
         }
     }
