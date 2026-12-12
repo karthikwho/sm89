@@ -80,7 +80,7 @@ __global__ void matvec_q8_0_kernel(const uint8_t* __restrict__ W,
     for (int b = 0; b < nb; ++b) {
         const uint8_t* blk = wrow + (size_t)b * 34;
         const float d = __half2float(*reinterpret_cast<const __half*>(blk));
-        const int8_t q = __ldg(((const int8_t*)blk) + 2 + lane);
+        const int8_t q = __ldcs(((const int8_t*)blk) + 2 + lane);
         acc = fmaf(d * (float)q, __ldg(xi + b * 32 + lane), acc);
     }
     acc = warp_reduce_sum(acc);
@@ -106,7 +106,7 @@ __global__ void matvec_q8_0_loopb_kernel(const uint8_t* __restrict__ W,
     for (int b = 0; b < nb; ++b) {
         const uint8_t* blk = wrow + (size_t)b * 34;
         const float d = __half2float(*reinterpret_cast<const __half*>(blk));
-        const int8_t q = __ldg(((const int8_t*)blk) + 2 + lane);
+        const int8_t q = __ldcs(((const int8_t*)blk) + 2 + lane);
         const float dq = d * (float)q;
         #pragma unroll
         for (int bb = 0; bb < NB; ++bb)
@@ -186,7 +186,7 @@ __global__ void matvec_q8_0_block_kernel(const uint8_t* __restrict__ W,
         const int blk = e >> 5;
         const uint8_t* bp = Wrow + (size_t)blk * 34;
         const float d = __half2float(*reinterpret_cast<const __half*>(bp));
-        const int8_t q = __ldg(((const int8_t*)bp) + 2 + (e & 31));
+        const int8_t q = __ldcs(((const int8_t*)bp) + 2 + (e & 31));
         acc = fmaf(d * (float)q, __ldg(xi + e), acc);
     }
     __shared__ float red[8];
