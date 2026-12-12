@@ -1685,18 +1685,21 @@ void causal_conv1d_step(const float* x, const float* w, const float* bias,
                         int64_t channels, int64_t kernel) {
     if (channels <= 0 || kernel <= 0 || x == nullptr || w == nullptr || out == nullptr) return;
     const int64_t hist_len = kernel - 1;
-    for (int64_t c = 0; c < channels; ++c) {
-        const float* wrow = w + (size_t) c * (size_t) kernel;
-        float* hrow = hist_len > 0 ? hist + (size_t) c * (size_t) hist_len : nullptr;
-        float acc = bias != nullptr ? bias[c] : 0.0f;
-        for (int64_t i = 0; i < hist_len; ++i) acc += wrow[i] * hrow[i];  // tap 0 = oldest
-        acc += wrow[kernel - 1] * x[c];                                  // new input = last tap
-        out[c] = acc;
-        // Slide: drop the oldest, append the newest input. No activation
-        // here -- SiLU is the caller's job (see docs/KERNEL_SEMANTICS.md).
-        for (int64_t i = 0; i + 1 < hist_len; ++i) hrow[i] = hrow[i + 1];
-        if (hist_len > 0) hrow[hist_len - 1] = x[c];
-    }
+    // Channels are independent (own hist row); parallelize over channels.
+    parallel_for(channels, channels * kernel, [&](int64_t c0, int64_t c1) {
+        for (int64_t c = c0; c < c1; ++c) {
+            const float* wrow = w + (size_t) c * (size_t) kernel;
+            float* hrow = hist_len > 0 ? hist + (size_t) c * (size_t) hist_len : nullptr;
+            float acc = bias != nullptr ? bias[c] : 0.0f;
+            for (int64_t i = 0; i < hist_len; ++i) acc += wrow[i] * hrow[i];  // tap 0 = oldest
+            acc += wrow[kernel - 1] * x[c];                                  // new input = last tap
+            out[c] = acc;
+            // Slide: drop the oldest, append the newest input. No activation
+            // here -- SiLU is the caller's job (see docs/KERNEL_SEMANTICS.md).
+            for (int64_t i = 0; i + 1 < hist_len; ++i) hrow[i] = hrow[i + 1];
+            if (hist_len > 0) hrow[hist_len - 1] = x[c];
+        }
+    });
 }
 
 }  // namespace sm89::kernels

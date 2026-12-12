@@ -77,7 +77,9 @@ float f16_to_f32(uint16_t h) {
 
 float sigmoidf(float x) { return 1.0f / (1.0f + std::exp(-x)); }
 void silu_inplace(float* x, int64_t n) {
-    for (int64_t i = 0; i < n; ++i) x[i] = x[i] / (1.0f + std::exp(-x[i]));
+    kernels::parallel_for_chunks(n, n, [&](int64_t b, int64_t e) {
+        for (int64_t i = b; i < e; ++i) x[i] = x[i] / (1.0f + std::exp(-x[i]));
+    });
 }
 float softplusf(float x) {  // ggml_softplus_f32 form
     return x > 20.0f ? x : std::log1pf(std::exp(x));
@@ -662,13 +664,15 @@ bool vision_embed_row(ModelImpl& st, const ModelConfig& cfg, uint32_t token, flo
 }
 
 void l2_norm_rows(float* x, int64_t rows, int64_t cols, float eps) {
-    for (int64_t r = 0; r < rows; ++r) {
-        float* row = x + r * cols;
-        double ss = 0.0;
-        for (int64_t i = 0; i < cols; ++i) ss += (double) row[i] * (double) row[i];
-        const float inv = (float) (1.0 / std::sqrt(ss + (double) eps));
-        for (int64_t i = 0; i < cols; ++i) row[i] *= inv;
-    }
+    kernels::parallel_for_chunks(rows, rows * cols, [&](int64_t r0, int64_t r1) {
+        for (int64_t r = r0; r < r1; ++r) {
+            float* row = x + r * cols;
+            double ss = 0.0;
+            for (int64_t i = 0; i < cols; ++i) ss += (double) row[i] * (double) row[i];
+            const float inv = (float) (1.0 / std::sqrt(ss + (double) eps));
+            for (int64_t i = 0; i < cols; ++i) row[i] *= inv;
+        }
+    });
 }
 
 }  // namespace
@@ -1218,21 +1222,27 @@ uint32_t step_token(ModelImpl& st, const ModelConfig& cfg, uint32_t token) {
                 kernels::rms_norm(st.ple_gated.data() + c * N, w.ple_norm_conv + c * N,
                                   st.ple_normd.data() + c * N, N, eps);
             // dilated depthwise conv (kernel 4, dilation 3): taps at -9,-6,-3,0 over normalized
-            for (int64_t cidx = 0; cidx < HCD; ++cidx) {
-                const float* hist_c = st.ple_hist.data() + cidx * 9;
-                const float* wk = w.ple_conv_f.data() + cidx * 4;
-                const float sum = wk[0] * hist_c[0] + wk[1] * hist_c[3] + wk[2] * hist_c[6] +
-                                  wk[3] * st.ple_normd[(size_t) cidx];
-                st.ple_act[(size_t) cidx] = sum / (1.0f + std::exp(-sum));
-            }
-            for (int64_t i = 0; i < HCD; ++i)
-                st.R[(size_t) i] = st.R[(size_t) i] + (st.ple_gated[(size_t) i] + st.ple_act[(size_t) i]);
+            kernels::parallel_for_chunks(HCD, HCD, [&](int64_t c0, int64_t c1) {
+                for (int64_t cidx = c0; cidx < c1; ++cidx) {
+                    const float* hist_c = st.ple_hist.data() + cidx * 9;
+                    const float* wk = w.ple_conv_f.data() + cidx * 4;
+                    const float sum = wk[0] * hist_c[0] + wk[1] * hist_c[3] + wk[2] * hist_c[6] +
+                                      wk[3] * st.ple_normd[(size_t) cidx];
+                    st.ple_act[(size_t) cidx] = sum / (1.0f + std::exp(-sum));
+                }
+            });
+            kernels::parallel_for_chunks(HCD, HCD, [&](int64_t i0, int64_t i1) {
+                for (int64_t i = i0; i < i1; ++i)
+                    st.R[(size_t) i] = st.R[(size_t) i] + (st.ple_gated[(size_t) i] + st.ple_act[(size_t) i]);
+            });
             // advance history: shift rows, append this token's normalized
-            for (int64_t cidx = 0; cidx < HCD; ++cidx) {
-                float* hist_c = st.ple_hist.data() + cidx * 9;
-                for (int r = 0; r < 8; ++r) hist_c[r] = hist_c[r + 1];
-                hist_c[8] = st.ple_normd[(size_t) cidx];
-            }
+            kernels::parallel_for_chunks(HCD, HCD, [&](int64_t c0, int64_t c1) {
+                for (int64_t cidx = c0; cidx < c1; ++cidx) {
+                    float* hist_c = st.ple_hist.data() + cidx * 9;
+                    for (int r = 0; r < 8; ++r) hist_c[r] = hist_c[r + 1];
+                    hist_c[8] = st.ple_normd[(size_t) cidx];
+                }
+            });
         }
 
         // ---- mixer half ----
@@ -1297,14 +1307,17 @@ uint32_t step_token(ModelImpl& st, const ModelConfig& cfg, uint32_t token) {
                                           st.ssm_state);
             t_add(TA.ssmdelta);
             // gated norm: rms(o)*ssm_norm*sigmoid(z), per v-head
-            for (int64_t h = 0; h < st.ssm_v; ++h) {
-                kernels::rms_norm(st.o4096.data() + h * st.ssm_state, w.ssm_norm, st.y4096.data() + h * st.ssm_state,
-                                  st.ssm_state, eps);
-                for (int64_t i = 0; i < st.ssm_state; ++i) {
-                    const float zv = z[(size_t) h * st.ssm_state + i];
-                    st.y4096[(size_t) h * st.ssm_state + i] *= sigmoidf(zv);
+            kernels::parallel_for_chunks(st.ssm_v, st.ssm_v * st.ssm_state,
+                                         [&](int64_t h0, int64_t h1) {
+                for (int64_t h = h0; h < h1; ++h) {
+                    kernels::rms_norm(st.o4096.data() + h * st.ssm_state, w.ssm_norm, st.y4096.data() + h * st.ssm_state,
+                                      st.ssm_state, eps);
+                    for (int64_t i = 0; i < st.ssm_state; ++i) {
+                        const float zv = z[(size_t) h * st.ssm_state + i];
+                        st.y4096[(size_t) h * st.ssm_state + i] *= sigmoidf(zv);
+                    }
                 }
-            }
+            });
             t_add(TA.ssmnorm);
             mv(w.ssm_out, st.y4096.data(), st.block_out.data());
             t_add(TA.ssm);
