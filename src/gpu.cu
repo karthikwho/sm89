@@ -753,6 +753,9 @@ struct GpuState {
     size_t cntcap = 0;
     void* xidxbuf = nullptr;
     size_t xidxcap = 0;
+    cudaStream_t stream = nullptr;  // dedicated (blocking) stream for graphed segments
+    std::unordered_map<uint64_t, cudaGraphExec_t> graphs;
+    std::unordered_map<uint64_t, int> graph_warm;
     void* q81buf = nullptr;  // MMVQ q8_1 quantized activations
     size_t q81cap = 0;
     void* qbuf = nullptr;    // DP4A quantized activations (int8)
@@ -817,8 +820,12 @@ GpuState& state() {
         st.init = true;
         cudaError_t err = cudaSetDevice(0);
         st.ok = (err == cudaSuccess);
-        if (!st.ok)
+        if (!st.ok) {
             std::fprintf(stderr, "sm89-gpu: cudaSetDevice failed: %s\n", cudaGetErrorString(err));
+        } else if (cudaStreamCreate(&st.stream) != cudaSuccess) {
+            std::fprintf(stderr, "sm89-gpu: stream create failed; graphs disabled\n");
+            st.stream = nullptr;
+        }
     }
     return st;
 }
@@ -1878,22 +1885,53 @@ static bool hc_launch_matvec(GpuState& st, uint32_t type, const void* dev_w,
     if (rb <= 0) return false;
     const int warps_per_block = 8;
     const int grid = (int) ((rows + warps_per_block - 1) / warps_per_block);
+    const cudaStream_t S = st.stream ? st.stream : 0;
     if (type == 8) {
         if (rows < 2048) {
-            matvec_q8_0_block_kernel<<<(int) rows, 256>>>(
+            matvec_q8_0_block_kernel<<<(int) rows, 256, 0, S>>>(
                 (const uint8_t*) dev_w, xdev, ydev, (int) rows, (int) cols, rb, 1);
         } else {
-            matvec_q8_0_kernel<<<grid, warps_per_block * 32>>>(
+            matvec_q8_0_kernel<<<grid, warps_per_block * 32, 0, S>>>(
                 (const uint8_t*) dev_w, xdev, ydev, (int) rows, (int) cols, rb, 1);
         }
     } else if (type == 14) {
-        matvec_q6_k_kernel<<<grid, warps_per_block * 32>>>(
+        matvec_q6_k_kernel<<<grid, warps_per_block * 32, 0, S>>>(
             (const uint8_t*) dev_w, xdev, ydev, (int) rows, (int) cols, rb, 1);
     } else {
         return false;
     }
-    (void) st;
     return cudaGetLastError() == cudaSuccess;
+}
+
+// hc_read body: launches only (no sync, no host memcpy-out). pxbuf must
+// already hold xn (staged by the wrapper). Safe to capture: no allocation,
+// no sync, no host-conditional launches after warmup.
+static bool hc_read_body(GpuState& st, void* dev_down, void* dev_up, uint32_t down_type,
+                         uint32_t up_type, int64_t n_lo, int64_t up_rows, int64_t n_embd,
+                         int64_t hc_dim, int64_t hc_lr, int64_t hc, size_t out_elems) {
+    const cudaStream_t S = st.stream ? st.stream : 0;
+    GPU_CHECK(cudaMemcpyAsync(st.hc_xn, st.pxbuf, (size_t) hc_dim * sizeof(float),
+                              cudaMemcpyHostToDevice, S));
+    if (!hc_launch_matvec(st, down_type, dev_down, (const float*) st.hc_xn,
+                          (float*) st.hc_lo, n_lo, hc_dim))
+        return false;
+    const float inv_hc = 1.0f / (float) hc;
+    hc_scale_silu_kernel<<<(unsigned) ((n_lo + 255) / 256), 256, 0, S>>>(
+        (float*) st.hc_lo, (int) n_lo, (int) hc_lr, inv_hc);
+    if (cudaGetLastError() != cudaSuccess) return false;
+    if (!hc_launch_matvec(st, up_type, dev_up, (const float*) st.hc_lo,
+                          (float*) st.hc_up, up_rows, n_lo))
+        return false;
+    hc_mix_kernel<<<(unsigned) ((n_embd + 255) / 256), 256, 0, S>>>(
+        (const float*) st.hc_xn, (const float*) st.hc_up, (float*) st.hc_out,
+        (int) n_embd, (int) hc, inv_hc);
+    if (cudaGetLastError() != cudaSuccess) return false;
+    GPU_CHECK(cudaMemcpyAsync((float*) st.hc_out + n_embd,
+                              (const float*) st.hc_lo + hc_lr,
+                              (size_t) hc * sizeof(float), cudaMemcpyDeviceToDevice, S));
+    GPU_CHECK(cudaMemcpyAsync(st.pybuf, st.hc_out, out_elems * sizeof(float),
+                              cudaMemcpyDeviceToHost, S));
+    return true;
 }
 
 bool sm89_gpu_hc_read(const float* xn_host, uint32_t down_type,
@@ -1926,35 +1964,100 @@ bool sm89_gpu_hc_read(const float* xn_host, uint32_t down_type,
     if (!ensure_pinned(&st.pxbuf, &st.pxcap, (size_t) hc_dim * sizeof(float)) ||
         !ensure_pinned(&st.pybuf, &st.pycap, out_elems * sizeof(float)))
         return false;
-    // rms_norm stays on CPU (double-exact sequential); upload xn only.
+    // rms_norm stays on CPU (double-exact sequential); stage xn only.
     std::memcpy(st.pxbuf, xn_host, (size_t) hc_dim * sizeof(float));
-    GPU_CHECK(cudaMemcpyAsync(st.hc_xn, st.pxbuf, (size_t) hc_dim * sizeof(float),
-                              cudaMemcpyHostToDevice, 0));
-    if (!hc_launch_matvec(st, down_type, dev_down, (const float*) st.hc_xn,
-                          (float*) st.hc_lo, n_lo, hc_dim))
-        return false;
-    const float inv_hc = 1.0f / (float) hc;
-    hc_scale_silu_kernel<<<(unsigned) ((n_lo + 255) / 256), 256>>>(
-        (float*) st.hc_lo, (int) n_lo, (int) hc_lr, inv_hc);
-    if (cudaGetLastError() != cudaSuccess) return false;
-    if (!hc_launch_matvec(st, up_type, dev_up, (const float*) st.hc_lo,
-                          (float*) st.hc_up, up_rows, n_lo))
-        return false;
-    hc_mix_kernel<<<(unsigned) ((n_embd + 255) / 256), 256>>>(
-        (const float*) st.hc_xn, (const float*) st.hc_up, (float*) st.hc_out,
-        (int) n_embd, (int) hc, inv_hc);
-    if (cudaGetLastError() != cudaSuccess) return false;
-    if (inject_out != nullptr) {
-        GPU_CHECK(cudaMemcpyAsync((float*) st.hc_out + n_embd,
-                                  (const float*) st.hc_lo + hc_lr,
-                                  (size_t) hc * sizeof(float), cudaMemcpyDeviceToDevice, 0));
+    const cudaStream_t S = st.stream ? st.stream : 0;
+    auto finish = [&]() {
+        std::memcpy(mixed, st.pybuf, (size_t) n_embd * sizeof(float));
+        if (inject_out != nullptr)
+            std::memcpy(inject_out, (const float*) st.pybuf + n_embd,
+                        (size_t) hc * sizeof(float));
+    };
+    static const bool graphs_on = [] {
+        const char* e = std::getenv("SM89_GRAPHS");
+        return e && e[0] == '1';
+    }();
+    if (graphs_on && st.stream) {
+        uint64_t key = 1469598103934665603ull;
+        auto mixk = [&](uint64_t v) {
+            key ^= v + 0x9e3779b97f4a7c15ull + (key << 6) + (key >> 2);
+        };
+        mixk((uint64_t) dev_down);
+        mixk((uint64_t) dev_up);
+        mixk((uint64_t) n_lo);
+        mixk((uint64_t) up_rows);
+        mixk((uint64_t) hc_dim);
+        mixk((uint64_t) hc_lr);
+        mixk(inject_out != nullptr ? 1 : 0);
+        auto it = st.graphs.find(key);
+        if (it != st.graphs.end()) {
+            if (cudaGraphLaunch(it->second, S) == cudaSuccess &&
+                cudaStreamSynchronize(S) == cudaSuccess) {
+                finish();
+                return true;
+            }
+            cudaGraphExecDestroy(it->second);
+            st.graphs.erase(it);
+            st.graph_warm[key] = -1000000;  // never retry this key
+        } else {
+            int& warm = st.graph_warm[key];
+            if (warm >= 2) {
+                cudaGraph_t graph = nullptr;
+                bool captured = false;
+                if (cudaStreamBeginCapture(S, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
+                    const bool ok = hc_read_body(st, dev_down, dev_up, down_type, up_type,
+                                                 n_lo, up_rows, n_embd, hc_dim, hc_lr, hc,
+                                                 out_elems);
+                    const cudaError_t e1 = cudaGetLastError();
+                    const cudaError_t e2 = cudaStreamEndCapture(S, &graph);
+                    if (ok && e1 == cudaSuccess && e2 == cudaSuccess && graph != nullptr) {
+                        size_t nodes = 0;
+                        cudaGraphGetNodes(graph, nullptr, &nodes);
+                        cudaGraphExec_t exec = nullptr;
+                        if (nodes > 0 &&
+                            cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0) ==
+                                cudaSuccess) {
+                            cudaGraphDestroy(graph);
+                            graph = nullptr;
+                            st.graphs[key] = exec;
+                            cudaGraphUpload(exec, S);
+                            if (cudaGraphLaunch(exec, S) == cudaSuccess &&
+                                cudaStreamSynchronize(S) == cudaSuccess) {
+                                captured = true;
+                                if (std::getenv("SM89_GRAPHS_DEBUG"))
+                                    std::fprintf(stderr, "sm89-graphs: captured key=%llx nodes=%zu\n",
+                                                 (unsigned long long) key, nodes);
+                            } else {
+                                cudaGraphExecDestroy(exec);
+                                st.graphs.erase(key);
+                            }
+                        }
+                    }
+                    if (graph != nullptr) cudaGraphDestroy(graph);
+                    if (!captured) {
+                        (void) cudaGetLastError();
+                        warm = -1000000;  // never retry this key
+                        if (std::getenv("SM89_GRAPHS_DEBUG"))
+                            std::fprintf(stderr, "sm89-graphs: capture FAILED key=%llx (direct)\n",
+                                         (unsigned long long) key);
+                    }
+                }
+                if (captured) {
+                    finish();
+                    return true;
+                }
+                // capture failed (launches were recorded, not executed):
+                // fall through to the direct body below.
+            } else if (warm >= 0) {
+                ++warm;
+            }
+        }
     }
-    GPU_CHECK(cudaMemcpyAsync(st.pybuf, st.hc_out, out_elems * sizeof(float),
-                              cudaMemcpyDeviceToHost, 0));
-    GPU_CHECK(cudaStreamSynchronize(0));
-    std::memcpy(mixed, st.pybuf, (size_t) n_embd * sizeof(float));
-    if (inject_out != nullptr)
-        std::memcpy(inject_out, (const float*) st.pybuf + n_embd, (size_t) hc * sizeof(float));
+    if (!hc_read_body(st, dev_down, dev_up, down_type, up_type, n_lo, up_rows, n_embd,
+                      hc_dim, hc_lr, hc, out_elems))
+        return false;
+    GPU_CHECK(cudaStreamSynchronize(S));
+    finish();
     return true;
 }
 
