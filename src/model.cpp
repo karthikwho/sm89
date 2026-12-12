@@ -295,14 +295,21 @@ static bool float_acts_on() {
     return yes;
 }
 
-// GPU delta in step_batch verify. Both forms measured no better than
-// CPU batched delta (single-row: pack+sync x270 calls/round; multi-row:
-// state-traffic floor same either way, CPU state is L3-hot). Opt-in
-// only (SM89_GPU_DELTA_BATCH=1); CPU delta remains the verify default.
-static bool delta_batch_wanted() {
+// GPU delta in step_batch. Multi-row batched form: opt-in for verify
+// windows (neutral there), but default for prefill batches B>=16 where
+// 64 sequential CPU delta calls per layer dominate. Kill switch:
+// SM89_GPU_DELTA_BATCH=0 disables all batched forms.
+static bool delta_batch_optin() {
     static const bool yes = [] {
         const char* e = std::getenv("SM89_GPU_DELTA_BATCH");
         return e && e[0] == '1';
+    }();
+    return yes;
+}
+static bool delta_batch_off() {
+    static const bool yes = [] {
+        const char* e = std::getenv("SM89_GPU_DELTA_BATCH");
+        return e && e[0] == '0';
     }();
     return yes;
 }
@@ -2178,14 +2185,14 @@ std::vector<uint32_t> step_batch(ModelImpl& st, const ModelConfig& cfg, const ui
             bool layer_gpu = false;
             bool gpu_batch = false;
             bool gpu_failed = false;
-            if (pos_snaps && gpu_ssm_wanted() &&
-                (delta_batch_wanted() || delta_verify_wanted())) {
+            if (gpu_ssm_wanted() && !delta_batch_off() &&
+                (pos_snaps ? (delta_batch_optin() || delta_verify_wanted()) : (B >= 16))) {
                 const size_t elems =
                     (size_t) st.ssm_v * (size_t) st.ssm_state * (size_t) st.ssm_state;
                 const float* seedp = sr.delta.s.empty() ? nullptr : sr.delta.s.data();
                 if (sm89_gpu_ssm_seed((int) l + 128, seedp, (int64_t) elems)) {
-                    layer_gpu = true;
-                    gpu_batch = delta_batch_wanted();
+                    gpu_batch = delta_batch_optin() || B >= 16;
+                    layer_gpu = gpu_batch || (pos_snaps && delta_verify_wanted());
                 }
             }
             const int64_t qk = st.ssm_state * st.ssm_k;
@@ -2323,6 +2330,14 @@ std::vector<uint32_t> step_batch(ModelImpl& st, const ModelConfig& cfg, const ui
                         }
                     }
                 }
+            }
+            if (!pos_snaps && gpu_batch && !gpu_failed) {
+                // Prefill: device scratch holds final state; host becomes
+                // authoritative again for later decode seeding.
+                if (sr.delta.s.empty())
+                    sr.delta.s.assign((size_t) st.ssm_v * st.ssm_state * st.ssm_state, 0.0f);
+                sm89_gpu_ssm_to_host((int) l + 128, sr.delta.s.data(),
+                                      (int64_t) sr.delta.s.size());
             }
             if (pos_snaps) {
                 if (layer_gpu && !gpu_failed) {
