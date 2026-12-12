@@ -140,6 +140,10 @@ void sm89_gpu_ssm_to_host(int layer, float* host_state, int64_t elems);
 // (Re)seed a device SSM state slot from host (async). Slots >=128 are
 // verify scratch (step_batch), never touched by step_token.
 bool sm89_gpu_ssm_seed(int layer, const float* host_state, int64_t elems);
+// Batched delta over B rows against pre-seeded device state (one launch).
+bool sm89_gpu_delta_batch(int layer, const float* q, const float* k, const float* v,
+                          const float* beta, const float* g, float* out, int64_t B,
+                          int64_t heads, int64_t head_dim, int64_t state_dim);
 
 // GPU hc_read chain from CPU-computed xn (rms_norm stays on CPU: the
 // sequential double sum is latency-bound on consumer FP64): down proj ->

@@ -61,6 +61,10 @@ bool sm89_gpu_delta_step(int, const float*, const float*, const float*, const fl
 }
 void sm89_gpu_ssm_to_host(int, float*, int64_t) {}
 bool sm89_gpu_ssm_seed(int, const float*, int64_t) { return false; }
+bool sm89_gpu_delta_batch(int, const float*, const float*, const float*, const float*,
+                          const float*, float*, int64_t, int64_t, int64_t, int64_t) {
+    return false;
+}
 void sm89_gpu_ssm_from_host(int, const float*, int64_t) {}
 void sm89_gpu_ssm_invalidate(int) {}
 bool sm89_gpu_experts_chain_batch(uint32_t, const uint8_t*, uint64_t, uint32_t,

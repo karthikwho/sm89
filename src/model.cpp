@@ -285,10 +285,18 @@ static bool float_acts_on() {
     return yes;
 }
 
-// GPU delta in step_batch verify (scratch device state per SSM layer).
-// Measured SLOWER than CPU batched delta (39.1s vs 32.9s wall, spec512
-// MTP): per-(row,layer) pack+sync overhead x270 calls/round beats the
-// kernel saving. Opt-in only (SM89_GPU_DELTA_VERIFY=1).
+// GPU delta in step_batch verify. Both forms measured no better than
+// CPU batched delta (single-row: pack+sync x270 calls/round; multi-row:
+// state-traffic floor same either way, CPU state is L3-hot). Opt-in
+// only (SM89_GPU_DELTA_BATCH=1); CPU delta remains the verify default.
+static bool delta_batch_wanted() {
+    static const bool yes = [] {
+        const char* e = std::getenv("SM89_GPU_DELTA_BATCH");
+        return e && e[0] == '1';
+    }();
+    return yes;
+}
+// Single-row GPU delta verify (opt-in): measured slower, kept for A/B.
 static bool delta_verify_wanted() {
     static const bool yes = [] {
         const char* e = std::getenv("SM89_GPU_DELTA_VERIFY");
@@ -296,7 +304,6 @@ static bool delta_verify_wanted() {
     }();
     return yes;
 }
-
 static bool gpu_hc_wanted() {
     // Default ON (token-identical vs CPU hc_read on spec148/512 benches);
     // SM89_GPU_HC=0 disables.
@@ -2138,17 +2145,30 @@ std::vector<uint32_t> step_batch(ModelImpl& st, const ModelConfig& cfg, const ui
             std::vector<float>& use_conv = pos_snaps ? scratch_conv : sr.conv_hist;
             // GPU-delta verify: scratch slots [128,256) seeded from the
             // (entry-synced) host state; commit finals via to_host.
+            // Batched multi-row form preferred; single-row behind env.
             bool layer_gpu = false;
+            bool gpu_batch = false;
             bool gpu_failed = false;
-            if (pos_snaps && gpu_ssm_wanted() && delta_verify_wanted()) {
+            if (pos_snaps && gpu_ssm_wanted() &&
+                (delta_batch_wanted() || delta_verify_wanted())) {
                 const size_t elems =
                     (size_t) st.ssm_v * (size_t) st.ssm_state * (size_t) st.ssm_state;
-                layer_gpu = sm89_gpu_ssm_seed((int) l + 128,
-                                              sr.delta.s.empty() ? nullptr : sr.delta.s.data(),
-                                              (int64_t) elems);
+                const float* seedp = sr.delta.s.empty() ? nullptr : sr.delta.s.data();
+                if (sm89_gpu_ssm_seed((int) l + 128, seedp, (int64_t) elems)) {
+                    layer_gpu = true;
+                    gpu_batch = delta_batch_wanted();
+                }
             }
             const int64_t qk = st.ssm_state * st.ssm_k;
             const float qscale = 1.0f / std::sqrt((float) st.ssm_state);
+            std::vector<float> qexp_all, kexp_all, v_all2, beta_all, gall_all;
+            if (gpu_batch) {
+                qexp_all.assign((size_t) B * st.ssm_v * st.ssm_state, 0.0f);
+                kexp_all.assign((size_t) B * st.ssm_v * st.ssm_state, 0.0f);
+                v_all2.assign((size_t) B * st.ssm_v * st.ssm_state, 0.0f);
+                beta_all.assign((size_t) B * st.ssm_v, 0.0f);
+                gall_all.assign((size_t) B * st.ssm_v, 0.0f);
+            }
             for (int64_t b = 0; b < B; ++b) {
                 float* qkv = qkvz_all.data() + (size_t) b * (st.ssm_channels + st.ssm_val);
                 float* z = qkv + st.ssm_channels;
@@ -2179,6 +2199,19 @@ std::vector<uint32_t> step_batch(ModelImpl& st, const ModelConfig& cfg, const ui
                     std::memcpy(pos_snaps->retain_gate[(size_t) l].data() +
                                     (size_t) b * st.ssm_v,
                                 st.gate_log.data(), (size_t) st.ssm_v * sizeof(float));
+                }
+                if (gpu_batch) {
+                    std::memcpy(qexp_all.data() + (size_t) b * st.ssm_v * st.ssm_state,
+                                st.qexp.data(), (size_t) st.ssm_v * st.ssm_state * sizeof(float));
+                    std::memcpy(kexp_all.data() + (size_t) b * st.ssm_v * st.ssm_state,
+                                st.kexp.data(), (size_t) st.ssm_v * st.ssm_state * sizeof(float));
+                    std::memcpy(v_all2.data() + (size_t) b * st.ssm_v * st.ssm_state, v,
+                                (size_t) st.ssm_v * st.ssm_state * sizeof(float));
+                    std::memcpy(beta_all.data() + (size_t) b * st.ssm_v, st.beta.data(),
+                                (size_t) st.ssm_v * sizeof(float));
+                    for (int64_t h = 0; h < st.ssm_v; ++h)
+                        gall_all[(size_t) b * st.ssm_v + h] = std::exp(st.gate_log[(size_t) h]);
+                    continue;
                 }
                 bool used_gpu = false;
                 if (layer_gpu && !gpu_failed) {
@@ -2212,6 +2245,53 @@ std::vector<uint32_t> step_batch(ModelImpl& st, const ModelConfig& cfg, const ui
                     for (int64_t i = 0; i < st.ssm_state; ++i) {
                         const float zv = z[(size_t) h * st.ssm_state + i];
                         yb[(size_t) h * st.ssm_state + i] *= sigmoidf(zv);
+                    }
+                }
+            }
+            if (gpu_batch) {
+                std::vector<float> o_all((size_t) B * st.ssm_v * st.ssm_state);
+                const bool bok = sm89_gpu_delta_batch(
+                    (int) l + 128, qexp_all.data(), kexp_all.data(), v_all2.data(),
+                    beta_all.data(), gall_all.data(), o_all.data(), B, st.ssm_v,
+                    st.ssm_state, st.ssm_state);
+                if (bok) {
+                    for (int64_t b = 0; b < B; ++b) {
+                        float* yb = y_all.data() + (size_t) b * st.ssm_val;
+                        const float* ob = o_all.data() + (size_t) b * st.ssm_v * st.ssm_state;
+                        const float* zb = qkvz_all.data() +
+                                          (size_t) b * (st.ssm_channels + st.ssm_val) +
+                                          st.ssm_channels;
+                        for (int64_t h = 0; h < st.ssm_v; ++h) {
+                            kernels::rms_norm(ob + h * st.ssm_state, w.ssm_norm,
+                                              yb + h * st.ssm_state, st.ssm_state, eps);
+                            for (int64_t i = 0; i < st.ssm_state; ++i) {
+                                const float zv = zb[(size_t) h * st.ssm_state + i];
+                                yb[(size_t) h * st.ssm_state + i] *= sigmoidf(zv);
+                            }
+                        }
+                    }
+                } else {
+                    gpu_failed = true;
+                    for (int64_t b = 0; b < B; ++b) {
+                        kernels::gated_delta_step(
+                            use_delta, qexp_all.data() + (size_t) b * st.ssm_v * st.ssm_state,
+                            kexp_all.data() + (size_t) b * st.ssm_v * st.ssm_state,
+                            v_all2.data() + (size_t) b * st.ssm_v * st.ssm_state,
+                            pos_snaps->retain_beta[(size_t) l].data() + (size_t) b * st.ssm_v,
+                            pos_snaps->retain_gate[(size_t) l].data() + (size_t) b * st.ssm_v,
+                            st.o4096.data(), st.ssm_v, st.ssm_state, st.ssm_state);
+                        float* yb = y_all.data() + (size_t) b * st.ssm_val;
+                        const float* zb = qkvz_all.data() +
+                                          (size_t) b * (st.ssm_channels + st.ssm_val) +
+                                          st.ssm_channels;
+                        for (int64_t h = 0; h < st.ssm_v; ++h) {
+                            kernels::rms_norm(st.o4096.data() + h * st.ssm_state, w.ssm_norm,
+                                              yb + h * st.ssm_state, st.ssm_state, eps);
+                            for (int64_t i = 0; i < st.ssm_state; ++i) {
+                                const float zv = zb[(size_t) h * st.ssm_state + i];
+                                yb[(size_t) h * st.ssm_state + i] *= sigmoidf(zv);
+                            }
+                        }
                     }
                 }
             }

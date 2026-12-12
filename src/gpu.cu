@@ -1766,6 +1766,77 @@ bool sm89_gpu_ssm_seed(int layer, const float* host_state, int64_t elems) {
     return true;
 }
 
+// Multi-row delta kernel: block per head; the B rows are processed
+// sequentially inside the kernel (state carried in device memory), so
+// one launch covers a whole verify window for this layer. Per-row
+// arithmetic identical to delta_step_kernel (same d-ascending order).
+__global__ void delta_batch_kernel(float* __restrict__ S, const float* __restrict__ q,
+                                   const float* __restrict__ k, const float* __restrict__ v,
+                                   const float* __restrict__ beta, const float* __restrict__ g,
+                                   float* __restrict__ out, int hd, int sd, int B) {
+    const int h = blockIdx.x;
+    const int j = threadIdx.x;
+    if (j >= hd) return;
+    const int heads = gridDim.x;
+    float* Sh = S + (size_t) h * sd * hd;
+    for (int b = 0; b < B; ++b) {
+        const float* qb = q + ((size_t) b * heads + h) * sd;
+        const float* kb = k + ((size_t) b * heads + h) * sd;
+        const float* vb = v + ((size_t) b * heads + h) * hd;
+        const float gh = g[(size_t) b * heads + h];
+        const float bh = beta[(size_t) b * heads + h];
+        for (int d = 0; d < sd; ++d) Sh[(size_t) d * hd + j] *= gh;
+        float kv = 0.0f;
+        for (int d = 0; d < sd; ++d) kv += Sh[(size_t) d * hd + j] * kb[d];
+        const float delta = bh * (vb[j] - kv);
+        for (int d = 0; d < sd; ++d) Sh[(size_t) d * hd + j] += kb[d] * delta;
+        float acc = 0.0f;
+        for (int d = 0; d < sd; ++d) acc += Sh[(size_t) d * hd + j] * qb[d];
+        out[((size_t) b * heads + h) * hd + j] = acc;
+    }
+}
+
+// Batched delta over B rows against pre-seeded device state ssm_dev[layer]
+// (seed via sm89_gpu_ssm_seed). Inputs packed once, one launch, one sync.
+bool sm89_gpu_delta_batch(int layer, const float* q, const float* k, const float* v,
+                          const float* beta, const float* g, float* out, int64_t B,
+                          int64_t heads, int64_t head_dim, int64_t state_dim) {
+    GpuState& st = state();
+    if (!st.ok || layer < 0 || layer >= 256 || B <= 0 || heads <= 0 || head_dim <= 0 ||
+        head_dim > 128 || state_dim <= 0 || q == nullptr || k == nullptr ||
+        v == nullptr || beta == nullptr || g == nullptr || out == nullptr)
+        return false;
+    const size_t elems = (size_t) heads * (size_t) state_dim * (size_t) head_dim;
+    if (st.ssm_dev[layer] == nullptr || st.ssm_elems[layer] != elems) return false;
+    const size_t nq = (size_t) B * (size_t) heads * (size_t) state_dim;
+    const size_t nv = (size_t) B * (size_t) heads * (size_t) head_dim;
+    const size_t nh = (size_t) B * (size_t) heads;
+    const size_t total = 2 * nq + nv + 2 * nh;
+    if (!ensure_buffer(&st.auxbuf, &st.auxcap, total * sizeof(float)) ||
+        !ensure_buffer(&st.ybuf, &st.ycap, nv * sizeof(float)) ||
+        !ensure_pinned(&st.pxbuf, &st.pxcap, total * sizeof(float)) ||
+        !ensure_pinned(&st.pybuf, &st.pycap, nv * sizeof(float)))
+        return false;
+    float* pack = (float*) st.pxbuf;
+    std::memcpy(pack, q, nq * sizeof(float));
+    std::memcpy(pack + nq, k, nq * sizeof(float));
+    std::memcpy(pack + 2 * nq, v, nv * sizeof(float));
+    std::memcpy(pack + 2 * nq + nv, beta, nh * sizeof(float));
+    std::memcpy(pack + 2 * nq + nv + nh, g, nh * sizeof(float));
+    GPU_CHECK(cudaMemcpyAsync(st.auxbuf, pack, total * sizeof(float),
+                              cudaMemcpyHostToDevice, 0));
+    const float* aux = (const float*) st.auxbuf;
+    delta_batch_kernel<<<(unsigned) heads, 128>>>(
+        (float*) st.ssm_dev[layer], aux, aux + nq, aux + 2 * nq, aux + 2 * nq + nv,
+        aux + 2 * nq + nv + nh, (float*) st.ybuf, (int) head_dim, (int) state_dim, (int) B);
+    if (cudaGetLastError() != cudaSuccess) return false;
+    GPU_CHECK(cudaMemcpyAsync(st.pybuf, st.ybuf, nv * sizeof(float),
+                              cudaMemcpyDeviceToHost, 0));
+    GPU_CHECK(cudaStreamSynchronize(0));
+    std::memcpy(out, st.pybuf, nv * sizeof(float));
+    return true;
+}
+
 void sm89_gpu_ssm_invalidate(int layer) {
     GpuState& st = state();
     if (!st.ok || layer < 0 || layer >= 256 || st.ssm_dev[layer] == nullptr) return;
