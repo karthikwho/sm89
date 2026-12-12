@@ -55,6 +55,15 @@ bool experts_chain(uint32_t tg, const uint8_t* bg, uint64_t sg, uint32_t tu,
                    uint64_t sd, const int32_t* ids, int64_t n_exp, int64_t ffn,
                    int64_t N, const float* x, float* y_down);
 
+// Batched variant for step_batch: entries [0,n_entries) grouped by
+// group_size rows sharing each x row (x_b = x + (i/group_size)*N).
+// One GPU sync total. Falls back to experts_matvec_flat when unavailable.
+bool experts_chain_batch(uint32_t tg, const uint8_t* bg, uint64_t sg, uint32_t tu,
+                         const uint8_t* bu, uint64_t su, uint32_t td, const uint8_t* bd,
+                         uint64_t sd, const int32_t* ids, int64_t n_entries,
+                         int64_t group_size, int64_t ffn, int64_t N, const float* x,
+                         float* y_down);
+
 // Flattened grouped experts for batched steps: entries [0, n_exp) in order,
 // entry i uses expert ids[i] and input x + (i / group_size) *
 // x_group_stride_elems (x_group_stride==0 shares one input). E.g. gate/up

@@ -63,6 +63,12 @@ void sm89_gpu_ssm_to_host(int, float*, int64_t) {}
 bool sm89_gpu_ssm_seed(int, const float*, int64_t) { return false; }
 void sm89_gpu_ssm_from_host(int, const float*, int64_t) {}
 void sm89_gpu_ssm_invalidate(int) {}
+bool sm89_gpu_experts_chain_batch(uint32_t, const uint8_t*, uint64_t, uint32_t,
+                                  const uint8_t*, uint64_t, uint32_t, const uint8_t*,
+                                  uint64_t, const int32_t*, int64_t, int64_t, int64_t,
+                                  int64_t, const float*, float*, bool) {
+    return false;
+}
 bool sm89_gpu_shared_chain(uint32_t, const uint8_t*, int64_t, uint32_t,
                            const uint8_t*, int64_t, uint32_t, const uint8_t*,
                            int64_t, const float*, const float*, float*, float*) {
@@ -1349,6 +1355,36 @@ bool experts_chain(uint32_t tg, const uint8_t* bg, uint64_t sg, uint32_t tu,
     if (!chain_on || !gpu_on || !gpu_experts) return false;
     return sm89_gpu_experts_chain(tg, bg, sg, tu, bu, su, td, bd, sd, ids, n_exp,
                                   ffn, N, x, y_down, gpu_upload);
+}
+
+bool experts_chain_batch(uint32_t tg, const uint8_t* bg, uint64_t sg, uint32_t tu,
+                         const uint8_t* bu, uint64_t su, uint32_t td, const uint8_t* bd,
+                         uint64_t sd, const int32_t* ids, int64_t n_entries,
+                         int64_t group_size, int64_t ffn, int64_t N, const float* x,
+                         float* y_down) {
+    static const bool gpu_on = [] {
+        const char* e = std::getenv("SM89_GPU");
+        return !(e && e[0] == '0');
+    }();
+    static const bool gpu_experts = [] {
+        const char* e = std::getenv("SM89_GPU_EXPERTS");
+        return !(e && e[0] == '0');
+    }();
+    static const bool gpu_upload = [] {
+        const char* e = std::getenv("SM89_GPU_EXPERTS_UPLOAD");
+        return e && e[0] == '1';
+    }();
+    // Batched chain measured SLOWER than flat split path at B=2..9
+    // (all-resident requirement + peek overhead, no CPU/GPU overlap):
+    // opt-in only via SM89_GPU_EXPERTS_CHAIN_BATCH=1.
+    static const bool chain_on = [] {
+        const char* e = std::getenv("SM89_GPU_EXPERTS_CHAIN_BATCH");
+        return e && e[0] == '1';
+    }();
+    if (!chain_on || !gpu_on || !gpu_experts) return false;
+    return sm89_gpu_experts_chain_batch(tg, bg, sg, tu, bu, su, td, bd, sd, ids,
+                                        n_entries, group_size, ffn, N, x, y_down,
+                                        gpu_upload);
 }
 
 bool experts_matvec(uint32_t type, const uint8_t* base, uint64_t expert_stride_bytes,

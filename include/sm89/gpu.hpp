@@ -68,6 +68,16 @@ bool sm89_gpu_experts_chain(uint32_t tg, const uint8_t* bg, uint64_t sg,
                             int64_t N, const float* x, float* y_down,
                             bool upload_misses);
 
+// Batched expert chain for step_batch verify/prefill: entries grouped by
+// (row,slot); entry i reads x row (i/group_size). Gate/up grouped, device
+// silu, down grouped — one sync. y_down layout [entries][N].
+bool sm89_gpu_experts_chain_batch(uint32_t tg, const uint8_t* bg, uint64_t sg,
+                                  uint32_t tu, const uint8_t* bu, uint64_t su,
+                                  uint32_t td, const uint8_t* bd, uint64_t sd,
+                                  const int32_t* ids, int64_t n_entries,
+                                  int64_t group_size, int64_t ffn, int64_t N,
+                                  const float* x, float* y_down, bool upload_misses);
+
 // GPU-resident KV cache (Q8_0 blocks: {f16 scale, int8[32]} per 32-elem
 // chunk) for step_batch attention. kv_upload appends n_rows cells starting
 // at cell0 for one attention layer; buffers grow to a cell cap (env
