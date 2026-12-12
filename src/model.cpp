@@ -1766,11 +1766,17 @@ struct StateSnapshot {
     std::vector<AttnSnap> attn;  // per attn[] entry
     std::vector<uint32_t> seq;
     int64_t pos = 0;
-    // Per-position rings filled by step_batch (optional): state after
-    // position b, for rollback to an accepted prefix without replay.
-    std::vector<std::vector<std::vector<float>>> delta_pos;  // [b][ssm idx]
-    std::vector<std::vector<std::vector<float>>> conv_pos;   // [b][ssm idx]
-    std::vector<std::vector<float>> ple_pos;                 // [b]
+    // Commit-by-replay retained inputs (filled by step_batch when
+    // pos_snaps != nullptr): verify runs SSM/PLE against scratch state;
+    // commit_replay replays kept rows' retained inputs into real state.
+    // No per-position state copies (was 63.1MiB/row of ring copies).
+    std::vector<std::vector<float>> retain_qkv;     // [layer][B*ssm_channels]
+    std::vector<std::vector<float>> retain_beta;    // [layer][B*ssm_v]
+    std::vector<std::vector<float>> retain_gate;    // [layer][B*ssm_v]
+    std::vector<std::vector<float>> scratch_delta;  // [layer] final verify delta
+    std::vector<std::vector<float>> scratch_conv;   // [layer] final verify conv hist
+    std::vector<float> retain_ple_normd;            // [B*HCD]
+    std::vector<float> scratch_ple_hist;            // final verify PLE hist
     struct AttnPos {
         size_t klen = 0, vlen = 0, plen = 0;
         float tail[3][128] = {};
@@ -1839,26 +1845,80 @@ void restore_snapshot(ModelImpl& st, const StateSnapshot& s) {
 // behalf beyond that; rollback via save/restore_snapshot).
 // Restore to the state after `accepted` batch positions (accepted>=1 uses
 // the per-position rings; accepted==0 restores the base snapshot).
-void restore_to_position(ModelImpl& st, const StateSnapshot& base, int64_t accepted) {
-    if (accepted <= 0) {
-        restore_snapshot(st, base);
-        return;
-    }
-    const int64_t b = accepted - 1;
-    for (size_t i = 0; i < st.ssm.size(); ++i) {
-        if ((int64_t) base.delta_pos.size() > b && i < base.delta_pos[(size_t) b].size()) {
-            st.ssm[i].delta.s = base.delta_pos[(size_t) b][i];
-            if (gpu_ssm_wanted() && !st.ssm[i].delta.s.empty())
-                sm89_gpu_ssm_from_host((int) i, st.ssm[i].delta.s.data(),
-                                       (int64_t) st.ssm[i].delta.s.size());
+// Commit a verify window: advance real SSM/PLE state by the first
+// n_keep rows only. Full accept copies the verify scratch state once;
+// partial accept replays retained conv inputs + post-transform
+// beta/gate through the real conv/delta state (bitwise same ops as
+// verify). Attn KV/pooled appends truncate to the attn_pos entry;
+// seq/pos commit here (step_batch deferred them when pos_snaps set).
+void commit_replay(ModelImpl& st, const ModelConfig& cfg, StateSnapshot& snap,
+                   const uint32_t* tokens, int64_t B, int64_t n_keep) {
+    const int64_t HCD = cfg.hc_count * cfg.hidden;
+    const int64_t qk = st.ssm_state * st.ssm_k;
+    const float qscale = 1.0f / std::sqrt((float) st.ssm_state);
+    const float eps = (float) st.eps;
+    const bool full = n_keep >= B;
+    // PLE history
+    if (!snap.retain_ple_normd.empty()) {
+        if (full) {
+            st.ple_hist = snap.scratch_ple_hist;
+        } else {
+            for (int64_t b = 0; b < n_keep; ++b) {
+                const float* normd = snap.retain_ple_normd.data() + (size_t) b * HCD;
+                kernels::parallel_for_chunks(HCD, HCD, [&](int64_t c0, int64_t c1) {
+                    for (int64_t cidx = c0; cidx < c1; ++cidx) {
+                        float* hist_c = st.ple_hist.data() + cidx * 9;
+                        for (int r = 0; r < 8; ++r) hist_c[r] = hist_c[r + 1];
+                        hist_c[8] = normd[(size_t) cidx];
+                    }
+                });
+            }
         }
-        if ((int64_t) base.conv_pos.size() > b && i < base.conv_pos[(size_t) b].size())
-            st.ssm[i].conv_hist = base.conv_pos[(size_t) b][i];
     }
-    if ((int64_t) base.ple_pos.size() > b) st.ple_hist = base.ple_pos[(size_t) b];
-    for (size_t i = 0; i < st.attn.size() && i < base.attn.size(); ++i) {
-        if ((int64_t) base.attn_pos.size() > b && i < base.attn_pos[(size_t) b].size()) {
-            const auto& ap = base.attn_pos[(size_t) b][i];
+    // SSM layers
+    for (size_t li = 0; li < st.ssm.size(); ++li) {
+        if (!cfg.recurrent_layers[li]) continue;
+        auto& sr = st.ssm[li];
+        const LayerW& w = st.layers[li];
+        if (full) {
+            if (li < snap.scratch_delta.size() && !snap.scratch_delta[li].empty())
+                sr.delta.s = snap.scratch_delta[li];
+            if (li < snap.scratch_conv.size() && !snap.scratch_conv[li].empty())
+                sr.conv_hist = snap.scratch_conv[li];
+        } else if (li < snap.retain_qkv.size() && !snap.retain_qkv[li].empty()) {
+            for (int64_t b = 0; b < n_keep; ++b) {
+                const float* qkv = snap.retain_qkv[li].data() + (size_t) b * st.ssm_channels;
+                kernels::causal_conv1d_step(qkv, w.ssm_conv, nullptr, sr.conv_hist.data(),
+                                            st.convout.data(), st.ssm_channels, st.ssm_convk);
+                silu_inplace(st.convout.data(), st.ssm_channels);
+                float* q = st.convout.data();
+                float* k = st.convout.data() + qk;
+                float* v = st.convout.data() + 2 * qk;
+                l2_norm_rows(q, st.ssm_k, st.ssm_state, eps);
+                l2_norm_rows(k, st.ssm_k, st.ssm_state, eps);
+                for (int64_t h = 0; h < st.ssm_v; ++h) {
+                    const int64_t kh = h % st.ssm_k;
+                    for (int64_t i = 0; i < st.ssm_state; ++i) {
+                        st.qexp[(size_t) h * st.ssm_state + i] =
+                            q[(size_t) kh * st.ssm_state + i] * qscale;
+                        st.kexp[(size_t) h * st.ssm_state + i] =
+                            k[(size_t) kh * st.ssm_state + i];
+                    }
+                }
+                kernels::gated_delta_step(sr.delta, st.qexp.data(), st.kexp.data(), v,
+                                          snap.retain_beta[li].data() + (size_t) b * st.ssm_v,
+                                          snap.retain_gate[li].data() + (size_t) b * st.ssm_v,
+                                          st.o4096.data(), st.ssm_v, st.ssm_state, st.ssm_state);
+            }
+        }
+        if (gpu_ssm_wanted() && !sr.delta.s.empty())
+            sm89_gpu_ssm_from_host((int) li, sr.delta.s.data(), (int64_t) sr.delta.s.size());
+    }
+    // Attn: truncate appends + restore tail/dead from kept row's entry
+    const int64_t b = n_keep - 1;
+    for (size_t i = 0; i < st.attn.size(); ++i) {
+        if ((int64_t) snap.attn_pos.size() > b && i < snap.attn_pos[(size_t) b].size()) {
+            const auto& ap = snap.attn_pos[(size_t) b][i];
             st.attn[i].kcache.resize(ap.klen);
             st.attn[i].vcache.resize(ap.vlen);
             st.attn[i].pooled.resize(ap.plen);
@@ -1867,8 +1927,9 @@ void restore_to_position(ModelImpl& st, const StateSnapshot& base, int64_t accep
             st.attn[i].dead_set = ap.dead_set;
         }
     }
-    st.seq.resize(base.seq.size() + (size_t) accepted);
-    st.pos = base.pos + accepted;
+    st.seq.resize(snap.seq.size());
+    for (int64_t i = 0; i < n_keep; ++i) st.seq.push_back(tokens[i]);
+    st.pos = snap.pos + n_keep;
 }
 
 std::vector<uint32_t> step_batch(ModelImpl& st, const ModelConfig& cfg, const uint32_t* tokens,
@@ -1905,9 +1966,11 @@ std::vector<uint32_t> step_batch(ModelImpl& st, const ModelConfig& cfg, const ui
         kernels::matvec_batch(t.data, t.type, t.rows(), t.cols(), in, B, out);
     };
     if (pos_snaps) {
-        pos_snaps->delta_pos.assign((size_t) B, std::vector<std::vector<float>>(st.ssm.size()));
-        pos_snaps->conv_pos.assign((size_t) B, std::vector<std::vector<float>>(st.ssm.size()));
-        pos_snaps->ple_pos.assign((size_t) B, {});
+        pos_snaps->retain_qkv.assign((size_t) cfg.block_count, {});
+        pos_snaps->retain_beta.assign((size_t) cfg.block_count, {});
+        pos_snaps->retain_gate.assign((size_t) cfg.block_count, {});
+        pos_snaps->scratch_delta.assign(st.ssm.size(), {});
+        pos_snaps->scratch_conv.assign(st.ssm.size(), {});
         pos_snaps->attn_pos.assign((size_t) B, std::vector<StateSnapshot::AttnPos>(st.attn.size()));
     }
 
@@ -1978,6 +2041,14 @@ std::vector<uint32_t> step_batch(ModelImpl& st, const ModelConfig& cfg, const ui
             ple_normd_all.assign((size_t) B * HCD, 0.0f);
             ple_act_all.assign((size_t) B * HCD, 0.0f);
             const float inv_sqrt_n = 1.0f / std::sqrt((float) N);
+            // Verify against scratch PLE hist (commit replays shifts);
+            // without pos_snaps the real hist advances in place as before.
+            std::vector<float> ple_hist_scratch;
+            float* ple_hist_use = st.ple_hist.data();
+            if (pos_snaps) {
+                ple_hist_scratch = st.ple_hist;
+                ple_hist_use = ple_hist_scratch.data();
+            }
             for (int64_t b = 0; b < B; ++b) {
                 float* Rb = R.data() + (size_t) b * HCD;
                 float* keyn = ple_keyn_all.data() + (size_t) b * HCD;
@@ -2004,7 +2075,7 @@ std::vector<uint32_t> step_batch(ModelImpl& st, const ModelConfig& cfg, const ui
                 for (int64_t c = 0; c < HC; ++c)
                     kernels::rms_norm(gated + c * N, w.ple_norm_conv + c * N, normd + c * N, N, eps);
                 for (int64_t cidx = 0; cidx < HCD; ++cidx) {
-                    const float* hist_c = st.ple_hist.data() + cidx * 9;
+                    const float* hist_c = ple_hist_use + cidx * 9;
                     const float* wk = w.ple_conv_f.data() + cidx * 4;
                     const float sum = wk[0] * hist_c[0] + wk[1] * hist_c[3] + wk[2] * hist_c[6] +
                                       wk[3] * normd[(size_t) cidx];
@@ -2012,11 +2083,14 @@ std::vector<uint32_t> step_batch(ModelImpl& st, const ModelConfig& cfg, const ui
                 }
                 for (int64_t i = 0; i < HCD; ++i) Rb[i] = Rb[i] + (gated[i] + act[i]);
                 for (int64_t cidx = 0; cidx < HCD; ++cidx) {
-                    float* hist_c = st.ple_hist.data() + cidx * 9;
+                    float* hist_c = ple_hist_use + cidx * 9;
                     for (int r = 0; r < 8; ++r) hist_c[r] = hist_c[r + 1];
                     hist_c[8] = normd[(size_t) cidx];
                 }
-                if (pos_snaps) pos_snaps->ple_pos[(size_t) b] = st.ple_hist;
+            }
+            if (pos_snaps) {
+                pos_snaps->retain_ple_normd = ple_normd_all;
+                pos_snaps->scratch_ple_hist = ple_hist_scratch;
             }
         }
 
@@ -2030,13 +2104,31 @@ std::vector<uint32_t> step_batch(ModelImpl& st, const ModelConfig& cfg, const ui
             mvb(w.attn_qkv_gate, mixed.data(), qkvz_all.data());
             mvb(w.ssm_beta_alpha, mixed.data(), ba_all.data());
             SsmRuntime& sr = st.ssm[(size_t) l];
+            // Verify against scratch state when pos_snaps (commit replays
+            // retained inputs into real state); plain prefill in place.
+            kernels::DeltaState scratch_delta;
+            std::vector<float> scratch_conv;
+            if (pos_snaps) {
+                scratch_delta.s = sr.delta.s;
+                scratch_conv = sr.conv_hist;
+                auto& rq = pos_snaps->retain_qkv[(size_t) l];
+                rq.assign((size_t) B * st.ssm_channels, 0.0f);
+                for (int64_t b = 0; b < B; ++b)
+                    std::memcpy(rq.data() + (size_t) b * st.ssm_channels,
+                                qkvz_all.data() + (size_t) b * (st.ssm_channels + st.ssm_val),
+                                (size_t) st.ssm_channels * sizeof(float));
+                pos_snaps->retain_beta[(size_t) l].assign((size_t) B * st.ssm_v, 0.0f);
+                pos_snaps->retain_gate[(size_t) l].assign((size_t) B * st.ssm_v, 0.0f);
+            }
+            kernels::DeltaState& use_delta = pos_snaps ? scratch_delta : sr.delta;
+            std::vector<float>& use_conv = pos_snaps ? scratch_conv : sr.conv_hist;
             const int64_t qk = st.ssm_state * st.ssm_k;
             const float qscale = 1.0f / std::sqrt((float) st.ssm_state);
             for (int64_t b = 0; b < B; ++b) {
                 float* qkv = qkvz_all.data() + (size_t) b * (st.ssm_channels + st.ssm_val);
                 float* z = qkv + st.ssm_channels;
                 float* ba = ba_all.data() + (size_t) b * 2 * st.ssm_v;
-                kernels::causal_conv1d_step(qkv, w.ssm_conv, nullptr, sr.conv_hist.data(),
+                kernels::causal_conv1d_step(qkv, w.ssm_conv, nullptr, use_conv.data(),
                                             st.convout.data(), st.ssm_channels, st.ssm_convk);
                 silu_inplace(st.convout.data(), st.ssm_channels);
                 float* q = st.convout.data();
@@ -2055,13 +2147,17 @@ std::vector<uint32_t> step_batch(ModelImpl& st, const ModelConfig& cfg, const ui
                         st.kexp[(size_t) h * st.ssm_state + i] = k[(size_t) kh * st.ssm_state + i];
                     }
                 }
-                kernels::gated_delta_step(sr.delta, st.qexp.data(), st.kexp.data(), v, st.beta.data(),
+                if (pos_snaps) {
+                    std::memcpy(pos_snaps->retain_beta[(size_t) l].data() +
+                                    (size_t) b * st.ssm_v,
+                                st.beta.data(), (size_t) st.ssm_v * sizeof(float));
+                    std::memcpy(pos_snaps->retain_gate[(size_t) l].data() +
+                                    (size_t) b * st.ssm_v,
+                                st.gate_log.data(), (size_t) st.ssm_v * sizeof(float));
+                }
+                kernels::gated_delta_step(use_delta, st.qexp.data(), st.kexp.data(), v, st.beta.data(),
                                           st.gate_log.data(), st.o4096.data(), st.ssm_v, st.ssm_state,
                                           st.ssm_state);
-                if (pos_snaps) {
-                    pos_snaps->delta_pos[(size_t) b][(size_t) l] = sr.delta.s;
-                    pos_snaps->conv_pos[(size_t) b][(size_t) l] = sr.conv_hist;
-                }
                 float* yb = y_all.data() + (size_t) b * st.ssm_val;
                 for (int64_t h = 0; h < st.ssm_v; ++h) {
                     kernels::rms_norm(st.o4096.data() + h * st.ssm_state, w.ssm_norm,
@@ -2071,6 +2167,10 @@ std::vector<uint32_t> step_batch(ModelImpl& st, const ModelConfig& cfg, const ui
                         yb[(size_t) h * st.ssm_state + i] *= sigmoidf(zv);
                     }
                 }
+            }
+            if (pos_snaps) {
+                pos_snaps->scratch_delta[(size_t) l] = std::move(scratch_delta.s);
+                pos_snaps->scratch_conv[(size_t) l] = std::move(scratch_conv);
             }
             mvb(w.ssm_out, y_all.data(), block_out.data());
         } else {
@@ -2491,8 +2591,11 @@ std::vector<uint32_t> step_batch(ModelImpl& st, const ModelConfig& cfg, const ui
             std::fprintf(out, "\n");
         }
     }
-    for (int64_t b = 0; b < B; ++b) st.seq.push_back(tokens[b]);
-    st.pos = pos0 + B;
+    if (!pos_snaps) {
+        for (int64_t b = 0; b < B; ++b) st.seq.push_back(tokens[b]);
+        st.pos = pos0 + B;
+    }
+    // pos_snaps: commit_replay appends kept tokens + advances pos.
     return preds;
 }
 
@@ -3004,7 +3107,7 @@ std::vector<uint32_t> Model::generate(const std::vector<uint32_t>& prompt, int m
                 std::fprintf(stderr, " accepted=%lld bonus=%u draft=%.1fms verify=%.1fms\n",
                              (long long) accepted, bonus, draft_ms, verify_ms);
             }
-            if (accepted < d) restore_to_position(st, snap, accepted + 1);
+            commit_replay(st, cfg_, snap, inputs.data(), (int64_t) inputs.size(), accepted + 1);
             // MTP KV catch-up for fed cells p..p+accepted-1 (chain cells
             // beyond are overwritten next round by position).
             for (int64_t b = 0; b < accepted; ++b)
@@ -3098,7 +3201,7 @@ std::vector<uint32_t> Model::generate(const std::vector<uint32_t>& prompt, int m
             }
             // Keep cur + accepted draft inputs (accepted+1 positions); the
             // bonus token is emitted but not yet fed.
-            if (accepted < d) restore_to_position(st, snap, accepted + 1);
+            commit_replay(st, cfg_, snap, inputs.data(), (int64_t) inputs.size(), accepted + 1);
             std::vector<uint32_t> emit;
             for (int64_t i = 0; i < accepted; ++i) emit.push_back(draft[(size_t) i]);
             emit.push_back(bonus);
