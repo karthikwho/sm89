@@ -259,6 +259,14 @@ static int64_t gpu_attn_decode_minpos() {
     return v;
 }
 
+static bool shexpert_chain_wanted() {
+    static const bool yes = [] {
+        const char* e = std::getenv("SM89_GPU_SHEXPERT_CHAIN");
+        return e && e[0] == '1';
+    }();
+    return yes;
+}
+
 static bool gpu_router_wanted() {
     static const bool yes = [] {
         const char* e = std::getenv("SM89_GPU_ROUTER");
@@ -1633,16 +1641,30 @@ uint32_t step_token(ModelImpl& st, const ModelConfig& cfg, uint32_t token) {
             }
             t_add(TA.experts);
             // shared expert, sigmoid scalar gate added plain
-            {
-                const MvOut outs[2] = {{&w.ffn_gate_shexp, st.sgate.data()},
-                                       {&w.ffn_up_shexp, st.sup.data()}};
-                mv_multi(st.mixed.data(), outs, 2);
+            float sgw;
+            bool shexpert_gpu = false;
+            float sg_gpu = 0.0f;
+            if (shexpert_chain_wanted()) {
+                shexpert_gpu = sm89_gpu_shared_chain(
+                    w.ffn_gate_shexp.type, w.ffn_gate_shexp.data, w.ffn_gate_shexp.rows(),
+                    w.ffn_up_shexp.type, w.ffn_up_shexp.data, w.ffn_up_shexp.rows(),
+                    w.ffn_down_shexp.type, w.ffn_down_shexp.data, N, st.mixed.data(),
+                    w.ffn_gate_inp_shexp, st.sdown.data(), &sg_gpu);
             }
-            kernels::silu_mul(st.sgate.data(), st.sup.data(), cfg.shared_expert_ffn);
-            mv(w.ffn_down_shexp, st.sgate.data(), st.sdown.data());
-            double sg = 0.0;
-            for (int64_t j = 0; j < N; ++j) sg += (double) w.ffn_gate_inp_shexp[j] * (double) st.mixed[(size_t) j];
-            const float sgw = sigmoidf((float) sg);
+            if (shexpert_gpu) {
+                sgw = sigmoidf(sg_gpu);
+            } else {
+                {
+                    const MvOut outs[2] = {{&w.ffn_gate_shexp, st.sgate.data()},
+                                           {&w.ffn_up_shexp, st.sup.data()}};
+                    mv_multi(st.mixed.data(), outs, 2);
+                }
+                kernels::silu_mul(st.sgate.data(), st.sup.data(), cfg.shared_expert_ffn);
+                mv(w.ffn_down_shexp, st.sgate.data(), st.sdown.data());
+                double sg = 0.0;
+                for (int64_t j = 0; j < N; ++j) sg += (double) w.ffn_gate_inp_shexp[j] * (double) st.mixed[(size_t) j];
+                sgw = sigmoidf((float) sg);
+            }
             for (int64_t j = 0; j < N; ++j) out[j] += sgw * st.sdown[(size_t) j];
         }
         if (dbg_enabled() && pos < 2)

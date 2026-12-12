@@ -1379,6 +1379,89 @@ bool sm89_gpu_hc_read(const float* xn_host, uint32_t down_type,
     return true;
 }
 
+__global__ void silu_mul_kernel(float* g, const float* u, int64_t n);
+
+// ---- Shared-expert chain (gate/up + silu + down + gate dot) ----
+__global__ void dot_reduce_kernel(const float* __restrict__ a,
+                                  const float* __restrict__ b, float* __restrict__ out,
+                                  int64_t n) {
+    // Single block; float accumulation (CPU reference sums in double —
+    // the sigmoid gate is insensitive at this magnitude, verified by
+    // end-to-end token identity).
+    __shared__ float sh[8];
+    float acc = 0.0f;
+    for (int64_t i = threadIdx.x; i < n; i += blockDim.x) acc += a[i] * b[i];
+    acc = warp_reduce_sum(acc);
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    if (lane == 0) sh[warp] = acc;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float s = 0.0f;
+        for (int w = 0; w < (int) (blockDim.x >> 5); ++w) s += sh[w];
+        *out = s;
+    }
+}
+
+bool sm89_gpu_shared_chain(uint32_t tg, const uint8_t* wg, int64_t rows_g,
+                           uint32_t tu, const uint8_t* wu, int64_t rows_u,
+                           uint32_t td, const uint8_t* wd, int64_t N,
+                           const float* x, const float* gate_row,
+                           float* sdown_out, float* sg_out) {
+    GpuState& st = state();
+    if (!st.ok || wg == nullptr || wu == nullptr || wd == nullptr || x == nullptr ||
+        gate_row == nullptr || sdown_out == nullptr || sg_out == nullptr ||
+        rows_g <= 0 || rows_g != rows_u || N <= 0)
+        return false;
+    if ((tg != 8 && tg != 14) || (tu != 8 && tu != 14) || (td != 8 && td != 14))
+        return false;
+    const int rb_g = row_bytes_for(tg, N);
+    const int rb_u = row_bytes_for(tu, N);
+    const int rb_d = row_bytes_for(td, rows_g);
+    if (rb_g <= 0 || rb_u <= 0 || rb_d <= 0) return false;
+    void* dev_g = nullptr;
+    void* dev_u = nullptr;
+    void* dev_d = nullptr;
+    if (!upload(wg, (size_t) rows_g * rb_g, tg, false, &dev_g) ||
+        !upload(wu, (size_t) rows_u * rb_u, tu, false, &dev_u) ||
+        !upload(wd, (size_t) N * rb_d, td, false, &dev_d))
+        return false;
+    if (!ensure_buffer(&st.xbuf, &st.xcap, (size_t) N * sizeof(float)) ||
+        !ensure_buffer(&st.auxbuf, &st.auxcap, (size_t) (N + 1) * sizeof(float)) ||
+        !ensure_buffer(&st.ybuf, &st.ycap, (size_t) N * sizeof(float)) ||
+        !ensure_buffer(&st.ch_g, &st.ch_gcap, (size_t) rows_g * sizeof(float)) ||
+        !ensure_buffer(&st.ch_u, &st.ch_ucap, (size_t) rows_u * sizeof(float)) ||
+        !ensure_pinned(&st.pxbuf, &st.pxcap, (size_t) N * sizeof(float)) ||
+        !ensure_pinned(&st.pybuf, &st.pycap, (size_t) N * sizeof(float)))
+        return false;
+    std::memcpy(st.pxbuf, x, (size_t) N * sizeof(float));
+    GPU_CHECK(cudaMemcpyAsync(st.xbuf, st.pxbuf, (size_t) N * sizeof(float),
+                              cudaMemcpyHostToDevice, 0));
+    std::memcpy(st.pybuf, gate_row, (size_t) N * sizeof(float));
+    GPU_CHECK(cudaMemcpyAsync(st.auxbuf, st.pybuf, (size_t) N * sizeof(float),
+                              cudaMemcpyHostToDevice, 0));
+    if (!hc_launch_matvec(st, tg, dev_g, (const float*) st.xbuf, (float*) st.ch_g,
+                          rows_g, N) ||
+        !hc_launch_matvec(st, tu, dev_u, (const float*) st.xbuf, (float*) st.ch_u,
+                          rows_u, N))
+        return false;
+    silu_mul_kernel<<<(unsigned) ((rows_g + 255) / 256), 256>>>(
+        (float*) st.ch_g, (const float*) st.ch_u, rows_g);
+    if (cudaGetLastError() != cudaSuccess) return false;
+    if (!hc_launch_matvec(st, td, dev_d, (const float*) st.ch_g, (float*) st.ybuf, N,
+                          rows_g))
+        return false;
+    dot_reduce_kernel<<<1, 256>>>((const float*) st.xbuf, (const float*) st.auxbuf,
+                                  (float*) st.auxbuf + N, N);
+    if (cudaGetLastError() != cudaSuccess) return false;
+    GPU_CHECK(cudaMemcpyAsync(st.pybuf, st.ybuf, (size_t) N * sizeof(float),
+                              cudaMemcpyDeviceToHost, 0));
+    GPU_CHECK(cudaMemcpyAsync(sg_out, (const float*) st.auxbuf + N, sizeof(float),
+                              cudaMemcpyDeviceToHost, 0));
+    GPU_CHECK(cudaStreamSynchronize(0));
+    std::memcpy(sdown_out, st.pybuf, (size_t) N * sizeof(float));
+    return true;
+}
+
 // ---- Fused MoE router (matvec + softmax + top-k) ----
 __global__ void router_topk_kernel(const float* __restrict__ logits,
                                    int32_t* __restrict__ ids_out,

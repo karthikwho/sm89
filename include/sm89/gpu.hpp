@@ -51,6 +51,15 @@ bool sm89_gpu_experts_matvec(uint32_t type, const uint8_t* base,
 bool sm89_gpu_router(uint32_t type, const uint8_t* w, int64_t rows, int64_t cols,
                      const float* x, int64_t kk, int32_t* ids_out, float* wts_out);
 
+// Shared-expert chain: gate/up matvecs over x, device silu_mul, down
+// matvec, plus the scalar gate dot (gate_row . x) — one sync total.
+// Types must be dense Q8_0/Q6_K. Returns false to fall back.
+bool sm89_gpu_shared_chain(uint32_t tg, const uint8_t* wg, int64_t rows_g,
+                           uint32_t tu, const uint8_t* wu, int64_t rows_u,
+                           uint32_t td, const uint8_t* wd, int64_t N,
+                           const float* x, const float* gate_row,
+                           float* sdown_out, float* sg_out);
+
 // Fused expert chain (gate+up+silu+down, one sync; see kernels.hpp).
 bool sm89_gpu_experts_chain(uint32_t tg, const uint8_t* bg, uint64_t sg,
                             uint32_t tu, const uint8_t* bu, uint64_t su,
