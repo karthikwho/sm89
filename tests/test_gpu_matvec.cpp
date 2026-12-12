@@ -312,6 +312,81 @@ static void check_mmvq_invariance(uint32_t type, int64_t rows, int64_t cols, siz
     CHECK(ok, label);
 }
 
+// Fused GPU SSM prep vs CPU reference (conv+SiLU+L2+expand): hist must
+// match bitwise (raw input copies); qexp/kexp/v within float tolerance
+// (expf + tree reduction differ from CPU exp/sequential sums by ulps).
+static void check_ssm_prep() {
+    using namespace sm89::kernels;
+    const int64_t B = 8, state = 128, ssm_k = 16, ssm_v = 32;
+    const int64_t qk = state * ssm_k, v_elems = ssm_v * state;
+    const int64_t channels = 2 * qk + v_elems, ld = channels + 4096;
+    const float eps = 1e-6f;
+    auto frand = [](int i) { return (float) (((i * 2654435761u) >> 8) % 1000) / 500.0f - 1.0f; };
+    std::vector<float> qkv((size_t) B * ld), convw((size_t) channels * 4);
+    std::vector<float> hist((size_t) channels * 3);
+    for (size_t i = 0; i < qkv.size(); ++i) qkv[i] = frand((int) i + 3);
+    for (size_t i = 0; i < convw.size(); ++i) convw[i] = frand((int) i + 555) * 0.25f;
+    for (size_t i = 0; i < hist.size(); ++i) hist[i] = frand((int) i + 901) * 0.5f;
+    // CPU reference.
+    std::vector<float> hist_ref = hist;
+    std::vector<float> qe_ref((size_t) B * v_elems), ke_ref((size_t) B * v_elems),
+        v_ref((size_t) B * v_elems), co((size_t) channels);
+    const float qscale = 1.0f / std::sqrt((float) state);
+    for (int64_t b = 0; b < B; ++b) {
+        causal_conv1d_step(qkv.data() + (size_t) b * ld, convw.data(), nullptr,
+                           hist_ref.data(), co.data(), channels, 4);
+        for (auto& v : co) v = v / (1.0f + std::exp(-v));
+        auto l2 = [&](float* seg) {
+            for (int64_t r = 0; r < ssm_k; ++r) {
+                double ss = 0.0;
+                for (int64_t i = 0; i < state; ++i) {
+                    const double x = seg[(size_t) r * state + i];
+                    ss += x * x;
+                }
+                const float inv = (float) (1.0 / std::sqrt(ss + (double) eps));
+                for (int64_t i = 0; i < state; ++i) seg[(size_t) r * state + i] *= inv;
+            }
+        };
+        l2(co.data());
+        l2(co.data() + qk);
+        for (int64_t h = 0; h < ssm_v; ++h) {
+            const int64_t kh = h % ssm_k;
+            for (int64_t i = 0; i < state; ++i) {
+                qe_ref[((size_t) b * ssm_v + h) * state + i] =
+                    co[(size_t) kh * state + i] * qscale;
+                ke_ref[((size_t) b * ssm_v + h) * state + i] =
+                    co[(size_t) qk + kh * state + i];
+            }
+        }
+        std::memcpy(v_ref.data() + (size_t) b * v_elems, co.data() + 2 * qk,
+                    (size_t) v_elems * sizeof(float));
+    }
+    // GPU path on a copy of hist (in/out).
+    std::vector<float> hist_gpu = hist, qe((size_t) B * v_elems), ke((size_t) B * v_elems),
+        vv((size_t) B * v_elems);
+    const bool ok = sm89_gpu_ssm_prep(qkv.data(), B, channels, ld, convw.data(),
+                                      hist_gpu.data(), qe.data(), ke.data(), vv.data(),
+                                      ssm_k, ssm_v, state, eps);
+    if (!ok) {
+        std::printf("ssm_prep: GPU path unavailable, skipped\n");
+        CHECK(true, "gpu ssm_prep available-or-skipped");
+        return;
+    }
+    auto worst = [](const std::vector<float>& a, const std::vector<float>& b) {
+        double w = 0.0;
+        for (size_t i = 0; i < a.size(); ++i)
+            w = std::max(w, (double) std::fabs(a[i] - b[i]));
+        return w;
+    };
+    const double wq = worst(qe, qe_ref), wk = worst(ke, ke_ref), wv = worst(vv, v_ref);
+    const bool hist_exact =
+        std::memcmp(hist_gpu.data(), hist_ref.data(), hist.size() * sizeof(float)) == 0;
+    std::printf("ssm_prep: qexp_maxdiff=%.3g kexp_maxdiff=%.3g v_maxdiff=%.3g hist_exact=%d\n",
+                wq, wk, wv, (int) hist_exact);
+    CHECK(hist_exact, "gpu ssm_prep hist bitwise");
+    CHECK(wq < 1e-4 && wk < 1e-4 && wv < 1e-4, "gpu ssm_prep outputs within tol");
+}
+
 int main() {
     setenv("SM89_GPU_EXPERTS_UPLOAD", "1", 1);
     // B=1 reference calls must reach the GPU impl (matvec single gate
@@ -341,6 +416,7 @@ int main() {
     check_batch(14, 8192, 2048, 210 * 8, 1, "Q6_K tall dp4a matvec");
     setenv("SM89_LMHEAD_DP4A", "0", 1);
     check_delta();
+    check_ssm_prep();
     std::printf("%d checks, %d failures\n", checks, failures);
     return failures == 0 ? 0 : 1;
 }

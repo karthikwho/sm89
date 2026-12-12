@@ -156,6 +156,14 @@ bool sm89_gpu_ssm_seed(int layer, const float* host_state, int64_t elems);
 bool sm89_gpu_delta_batch(int layer, const float* q, const float* k, const float* v,
                           const float* beta, const float* g, float* out, int64_t B,
                           int64_t heads, int64_t head_dim, int64_t state_dim);
+// Fused SSM prep for step_batch: causal conv1d (kernel 4 taps over rows,
+// hist in/out) + SiLU + per-head L2 normalize + q/k expand. qkv rows have
+// stride qkv_ld floats; hist_io holds channels*3 floats in/out.
+// qexp_out/kexp_out: [B][ssm_v][state]; v_out: [B][ssm_v*state] (convout tail).
+bool sm89_gpu_ssm_prep(const float* qkv, int64_t B, int64_t channels, int64_t qkv_ld,
+                       const float* convw, float* hist_io, float* qexp_out,
+                       float* kexp_out, float* v_out, int64_t ssm_k, int64_t ssm_v,
+                       int64_t state, float eps);
 
 // GPU hc_read chain from CPU-computed xn (rms_norm stays on CPU: the
 // sequential double sum is latency-bound on consumer FP64): down proj ->

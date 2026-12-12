@@ -321,6 +321,15 @@ static bool delta_verify_wanted() {
     }();
     return yes;
 }
+// Fused GPU SSM prep (conv+SiLU+L2+expand) for prefill batches.
+// Opt-in while measured; SM89_SSM_PREP=1 enables.
+static bool ssm_prep_wanted() {
+    static const bool yes = [] {
+        const char* e = std::getenv("SM89_SSM_PREP");
+        return e && e[0] == '1';
+    }();
+    return yes;
+}
 static bool gpu_hc_wanted() {
     // Default ON (token-identical vs CPU hc_read on spec148/512 benches);
     // SM89_GPU_HC=0 disables.
@@ -2218,14 +2227,41 @@ std::vector<uint32_t> step_batch(ModelImpl& st, const ModelConfig& cfg, const ui
             }
             const int64_t qk = st.ssm_state * st.ssm_k;
             const float qscale = 1.0f / std::sqrt((float) st.ssm_state);
-            std::vector<float> qexp_all, kexp_all, v_all2, beta_all, gall_all;
+            std::vector<float> qexp_all, kexp_all, v_all2, beta_all, gall_all, gate_all;
             if (gpu_batch) {
                 qexp_all.assign((size_t) B * st.ssm_v * st.ssm_state, 0.0f);
                 kexp_all.assign((size_t) B * st.ssm_v * st.ssm_state, 0.0f);
                 v_all2.assign((size_t) B * st.ssm_v * st.ssm_state, 0.0f);
                 beta_all.assign((size_t) B * st.ssm_v, 0.0f);
                 gall_all.assign((size_t) B * st.ssm_v, 0.0f);
+                gate_all.assign((size_t) B * st.ssm_v, 0.0f);
             }
+            // Fused GPU SSM prep (prefill only; verify keeps the CPU
+            // loop so commit-by-replay stays bitwise-identical). Fills
+            // qexp/kexp/v + beta/gate; on delta_batch failure the CPU
+            // fallback below replays from these buffers.
+            bool prep_done = false;
+            if (gpu_batch && !pos_snaps && ssm_prep_wanted() &&
+                use_conv.size() == (size_t) st.ssm_channels * 3) {
+                if (sm89_gpu_ssm_prep(qkvz_all.data(), B, st.ssm_channels,
+                                      st.ssm_channels + st.ssm_val, w.ssm_conv,
+                                      use_conv.data(), qexp_all.data(), kexp_all.data(),
+                                      v_all2.data(), st.ssm_k, st.ssm_v, st.ssm_state,
+                                      eps)) {
+                    for (int64_t b = 0; b < B; ++b) {
+                        const float* ba = ba_all.data() + (size_t) b * 2 * st.ssm_v;
+                        for (int64_t h = 0; h < st.ssm_v; ++h) {
+                            beta_all[(size_t) b * st.ssm_v + h] = sigmoidf(ba[h]);
+                            const float gl =
+                                softplusf(ba[st.ssm_v + h] + w.ssm_dt[h]) * w.ssm_a[h];
+                            gate_all[(size_t) b * st.ssm_v + h] = gl;
+                            gall_all[(size_t) b * st.ssm_v + h] = std::exp(gl);
+                        }
+                    }
+                    prep_done = true;
+                }
+            }
+            if (!prep_done)
             for (int64_t b = 0; b < B; ++b) {
                 float* qkv = qkvz_all.data() + (size_t) b * (st.ssm_channels + st.ssm_val);
                 float* z = qkv + st.ssm_channels;
@@ -2266,8 +2302,10 @@ std::vector<uint32_t> step_batch(ModelImpl& st, const ModelConfig& cfg, const ui
                                 (size_t) st.ssm_v * st.ssm_state * sizeof(float));
                     std::memcpy(beta_all.data() + (size_t) b * st.ssm_v, st.beta.data(),
                                 (size_t) st.ssm_v * sizeof(float));
-                    for (int64_t h = 0; h < st.ssm_v; ++h)
+                    for (int64_t h = 0; h < st.ssm_v; ++h) {
                         gall_all[(size_t) b * st.ssm_v + h] = std::exp(st.gate_log[(size_t) h]);
+                        gate_all[(size_t) b * st.ssm_v + h] = st.gate_log[(size_t) h];
+                    }
                     continue;
                 }
                 bool used_gpu = false;
@@ -2335,8 +2373,8 @@ std::vector<uint32_t> step_batch(ModelImpl& st, const ModelConfig& cfg, const ui
                             use_delta, qexp_all.data() + (size_t) b * st.ssm_v * st.ssm_state,
                             kexp_all.data() + (size_t) b * st.ssm_v * st.ssm_state,
                             v_all2.data() + (size_t) b * st.ssm_v * st.ssm_state,
-                            pos_snaps->retain_beta[(size_t) l].data() + (size_t) b * st.ssm_v,
-                            pos_snaps->retain_gate[(size_t) l].data() + (size_t) b * st.ssm_v,
+                            beta_all.data() + (size_t) b * st.ssm_v,
+                            gate_all.data() + (size_t) b * st.ssm_v,
                             st.o4096.data(), st.ssm_v, st.ssm_state, st.ssm_state);
                         float* yb = y_all.data() + (size_t) b * st.ssm_val;
                         const float* zb = qkvz_all.data() +

@@ -77,3 +77,11 @@ $(GPU_BUILD)/test_model: tests/test_model.cpp $(GPU_OBJS) $(GPU_BUILD)/gpu.o $(M
 
 .PHONY: test-model-gpu
 test-model-gpu: $(GPU_BUILD)/test_model
+
+$(GPU_BUILD)/test_gpu_matvec: tests/test_gpu_matvec.cpp $(GPU_OBJS) $(GPU_BUILD)/gpu.o $(MMQ_OBJS) src/gpu.cu
+	@mkdir -p $(GPU_BUILD)
+	$(CXX) $(GPU_CXXFLAGS) -o $@ $< $(GPU_OBJS) $(GPU_BUILD)/gpu.o $(MMQ_OBJS) -L/opt/cuda/lib64 -lcudart -lcuda
+
+.PHONY: test-gpu-units
+test-gpu-units: $(GPU_BUILD)/test_gpu_matvec
+	$(GPU_BUILD)/test_gpu_matvec

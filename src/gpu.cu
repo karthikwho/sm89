@@ -772,6 +772,13 @@ struct GpuState {
     size_t ssm_elems[256] = {};
     void* auxbuf = nullptr;  // packed delta-step inputs
     size_t auxcap = 0;
+    void* ssmp_qkv = nullptr; size_t ssmp_qkvcap = 0;
+    void* ssmp_cw = nullptr;  size_t ssmp_cwcap = 0;
+    void* ssmp_hist = nullptr; size_t ssmp_histcap = 0;
+    void* ssmp_co = nullptr;  size_t ssmp_cocap = 0;
+    void* ssmp_qe = nullptr;  size_t ssmp_qecap = 0;
+    void* ssmp_ke = nullptr;  size_t ssmp_kecap = 0;
+    void* ssmp_vo = nullptr;  size_t ssmp_vocap = 0;
     void* mmq_gu = nullptr;   size_t mmq_gucap = 0;    // gathered gate+up group buffer
     void* mmq_d = nullptr;    size_t mmq_dcap = 0;     // gathered down group buffer
     void* mmq_xq = nullptr;   size_t mmq_xqcap = 0;    // q8_1 activations (sorted)
@@ -1976,6 +1983,152 @@ bool sm89_gpu_delta_batch(int layer, const float* q, const float* k, const float
                               cudaMemcpyDeviceToHost, 0));
     GPU_CHECK(cudaStreamSynchronize(0));
     std::memcpy(out, st.pybuf, nv * sizeof(float));
+    return true;
+}
+
+// ---- Fused SSM prep for step_batch (prefill): causal conv1d (4 taps,
+// rows sequential per channel, hist carried in registers) + SiLU, then
+// per-head L2 normalize of q/k segments (double accumulation, matching
+// the CPU l2_norm_rows tolerance) and q/k expand + v copy. Writes
+// hist_io only on full success, so callers can fall back to the CPU
+// loop with the original hist intact on any failure.
+__global__ void ssm_conv_silu_kernel(const float* __restrict__ x, int64_t ld,
+                                     const float* __restrict__ w,
+                                     float* __restrict__ hist,
+                                     float* __restrict__ out, int B, int ch) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= ch) return;
+    float h0 = hist[(size_t) c * 3], h1 = hist[(size_t) c * 3 + 1], h2 = hist[(size_t) c * 3 + 2];
+    const float w0 = w[(size_t) c * 4], w1 = w[(size_t) c * 4 + 1];
+    const float w2 = w[(size_t) c * 4 + 2], w3 = w[(size_t) c * 4 + 3];
+    for (int b = 0; b < B; ++b) {
+        const float xv = x[(size_t) b * ld + c];
+        float acc = w0 * h0;
+        acc += w1 * h1;
+        acc += w2 * h2;
+        acc += w3 * xv;
+        out[(size_t) b * ch + c] = acc / (1.0f + expf(-acc));
+        h0 = h1; h1 = h2; h2 = xv;
+    }
+    hist[(size_t) c * 3] = h0; hist[(size_t) c * 3 + 1] = h1; hist[(size_t) c * 3 + 2] = h2;
+}
+
+__global__ void ssm_l2_kernel(float* __restrict__ co, int64_t channels, int64_t qk,
+                              int ssm_k, int state, float eps) {
+    // One block per (b, segment, row); flat block over B*2*ssm_k.
+    const int64_t flat = blockIdx.x;
+    const int64_t r = flat % ssm_k;
+    const int64_t tmp = flat / ssm_k;
+    const int64_t seg = tmp % 2;
+    const int64_t b = tmp / 2;
+    float* rowp = co + b * channels + seg * qk + r * state;
+    __shared__ double red[256];
+    double ss = 0.0;
+    for (int i = threadIdx.x; i < state; i += blockDim.x) {
+        const double v = (double) rowp[i];
+        ss += v * v;
+    }
+    red[threadIdx.x] = ss;
+    __syncthreads();
+    for (int s = blockDim.x / 2; s > 0; s >>= 1) {
+        if (threadIdx.x < (unsigned) s) red[threadIdx.x] += red[threadIdx.x + s];
+        __syncthreads();
+    }
+    __shared__ float inv_s;
+    if (threadIdx.x == 0) inv_s = (float) (1.0 / sqrt(red[0] + (double) eps));
+    __syncthreads();
+    const float inv = inv_s;
+    for (int i = threadIdx.x; i < state; i += blockDim.x) rowp[i] *= inv;
+}
+
+__global__ void ssm_expand_kernel(const float* __restrict__ co, float* __restrict__ qe,
+                                  float* __restrict__ ke, float* __restrict__ vo,
+                                  int64_t channels, int64_t qk, int64_t ssm_k,
+                                  int64_t ssm_v, int64_t state, float qscale,
+                                  int64_t total) {
+    const int64_t per = ssm_v * state;  // per-row qexp elems
+    for (int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; idx < total;
+         idx += (int64_t) gridDim.x * blockDim.x) {
+        const int64_t b = (idx % (total / 3)) / per;
+        const int64_t rem = idx % per;
+        const int64_t h = rem / state;
+        const int64_t i = rem % state;
+        const int64_t kh = h % ssm_k;
+        const float* base = co + b * channels;
+        if (idx < per * (total / (3 * per))) {
+            qe[idx] = base[kh * state + i] * qscale;
+        } else if (idx < 2 * per * (total / (3 * per))) {
+            ke[idx - per * (total / (3 * per))] = base[qk + kh * state + i];
+        } else {
+            vo[idx - 2 * per * (total / (3 * per))] = base[2 * qk + rem];
+        }
+    }
+}
+
+bool sm89_gpu_ssm_prep(const float* qkv, int64_t B, int64_t channels, int64_t qkv_ld,
+                       const float* convw, float* hist_io, float* qexp_out,
+                       float* kexp_out, float* v_out, int64_t ssm_k, int64_t ssm_v,
+                       int64_t state_dim, float eps) {
+    GpuState& st = state();
+    if (!st.ok || B <= 0 || channels <= 0 || qkv_ld < channels || state_dim <= 0 ||
+        state_dim > 256 || ssm_k <= 0 || ssm_v <= 0 || qkv == nullptr ||
+        convw == nullptr || hist_io == nullptr || qexp_out == nullptr ||
+        kexp_out == nullptr || v_out == nullptr)
+        return false;
+    const int64_t qk = state_dim * ssm_k;
+    const int64_t v_elems = ssm_v * state_dim;
+    if (channels != 2 * qk + v_elems) return false;
+    const size_t in_elems = (size_t) B * (size_t) qkv_ld;
+    const size_t co_elems = (size_t) B * (size_t) channels;
+    const size_t qe_elems = (size_t) B * (size_t) v_elems;
+    const size_t hist_elems = (size_t) channels * 3;
+    if (!ensure_buffer(&st.ssmp_qkv, &st.ssmp_qkvcap, in_elems * sizeof(float)) ||
+        !ensure_buffer(&st.ssmp_cw, &st.ssmp_cwcap, (size_t) channels * 4 * sizeof(float)) ||
+        !ensure_buffer(&st.ssmp_hist, &st.ssmp_histcap, hist_elems * sizeof(float)) ||
+        !ensure_buffer(&st.ssmp_co, &st.ssmp_cocap, co_elems * sizeof(float)) ||
+        !ensure_buffer(&st.ssmp_qe, &st.ssmp_qecap, qe_elems * sizeof(float)) ||
+        !ensure_buffer(&st.ssmp_ke, &st.ssmp_kecap, qe_elems * sizeof(float)) ||
+        !ensure_buffer(&st.ssmp_vo, &st.ssmp_vocap, qe_elems * sizeof(float)) ||
+        !ensure_pinned(&st.pxbuf, &st.pxcap, in_elems * sizeof(float)) ||
+        !ensure_pinned(&st.pybuf, &st.pycap, (3 * qe_elems + hist_elems) * sizeof(float)))
+        return false;
+    std::memcpy(st.pxbuf, qkv, in_elems * sizeof(float));
+    GPU_CHECK(cudaMemcpyAsync(st.ssmp_qkv, st.pxbuf, in_elems * sizeof(float),
+                              cudaMemcpyHostToDevice, 0));
+    GPU_CHECK(cudaMemcpyAsync(st.ssmp_cw, convw, (size_t) channels * 4 * sizeof(float),
+                              cudaMemcpyHostToDevice, 0));
+    GPU_CHECK(cudaMemcpyAsync(st.ssmp_hist, hist_io, hist_elems * sizeof(float),
+                              cudaMemcpyHostToDevice, 0));
+    const int conv_blocks = (int) ((channels + 255) / 256);
+    ssm_conv_silu_kernel<<<conv_blocks, 256>>>(
+        (const float*) st.ssmp_qkv, qkv_ld, (const float*) st.ssmp_cw,
+        (float*) st.ssmp_hist, (float*) st.ssmp_co, (int) B, (int) channels);
+    if (cudaGetLastError() != cudaSuccess) return false;
+    int nt = 128;
+    while (nt < state_dim && nt < 256) nt *= 2;
+    ssm_l2_kernel<<<(unsigned) (B * 2 * ssm_k), nt>>>(
+        (float*) st.ssmp_co, channels, qk, (int) ssm_k, (int) state_dim, eps);
+    if (cudaGetLastError() != cudaSuccess) return false;
+    const int64_t total3 = 3 * (int64_t) qe_elems;
+    const int64_t exp_blocks = (total3 + 255) / 256;
+    const float qscale = 1.0f / sqrtf((float) state_dim);
+    ssm_expand_kernel<<<(unsigned) exp_blocks, 256>>>(
+        (const float*) st.ssmp_co, (float*) st.ssmp_qe, (float*) st.ssmp_ke,
+        (float*) st.ssmp_vo, channels, qk, ssm_k, ssm_v, state_dim, qscale, total3);
+    if (cudaGetLastError() != cudaSuccess) return false;
+    GPU_CHECK(cudaMemcpyAsync(st.pybuf, st.ssmp_qe, qe_elems * sizeof(float),
+                              cudaMemcpyDeviceToHost, 0));
+    GPU_CHECK(cudaMemcpyAsync((float*) st.pybuf + qe_elems, st.ssmp_ke,
+                              qe_elems * sizeof(float), cudaMemcpyDeviceToHost, 0));
+    GPU_CHECK(cudaMemcpyAsync((float*) st.pybuf + 2 * qe_elems, st.ssmp_vo,
+                              qe_elems * sizeof(float), cudaMemcpyDeviceToHost, 0));
+    GPU_CHECK(cudaMemcpyAsync((float*) st.pybuf + 3 * qe_elems, st.ssmp_hist,
+                              hist_elems * sizeof(float), cudaMemcpyDeviceToHost, 0));
+    GPU_CHECK(cudaStreamSynchronize(0));
+    std::memcpy(qexp_out, st.pybuf, qe_elems * sizeof(float));
+    std::memcpy(kexp_out, (const float*) st.pybuf + qe_elems, qe_elems * sizeof(float));
+    std::memcpy(v_out, (const float*) st.pybuf + 2 * qe_elems, qe_elems * sizeof(float));
+    std::memcpy(hist_io, (const float*) st.pybuf + 3 * qe_elems, hist_elems * sizeof(float));
     return true;
 }
 
