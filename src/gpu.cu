@@ -627,31 +627,40 @@ __global__ void matvec_grouped_kernel(const uint8_t* const* __restrict__ ptrs,
         __shared__ float cvtab[16];
         if (threadIdx.x < 16) cvtab[threadIdx.x] = k_iq_cv[threadIdx.x];
         __syncthreads();
-        for (int b = 0; b < nb; ++b) {
-            const uint8_t* blk = Wrow + (size_t)b * 136;
+        // Chunked: lane owns 8 consecutive elems of each 256-block.
+        // Software-pipelined: next block's packed load issued while the
+        // current block computes (kernels are memory-latency bound).
+        const int g = lane >> 2;
+        const int within = (lane & 3) * 8;
+        const bool hi = within >= 16;
+        auto load_block = [&](int b, uint64_t& packed, float& scale) {
+            const uint8_t* blk = Wrow + (size_t) b * 136;
             const float d = __half2float(*reinterpret_cast<const __half*>(blk));
             uint16_t sh;
             __builtin_memcpy(&sh, blk + 2, 2);
             const uint8_t* sl = blk + 4;
             const uint8_t* qs = blk + 8;
-            {
-                // Chunked: lane owns 8 consecutive elems of the 256-block.
-                const int g = lane >> 2;
-                const int within = (lane & 3) * 8;
-                const int sc6 = (int)(((sl[g / 2] >> (4 * (g % 2))) & 0xF) |
-                                      (((sh >> (2 * g)) & 0x3) << 4));
-                const float scale = d * (float) (sc6 - 32);
-                const bool hi = within >= 16;
-                uint64_t packed;
-                __builtin_memcpy(&packed, qs + g * 16 + (hi ? within - 16 : within), 8);
-                const float* xseg = xi + b * 256 + lane * 8;
-                #pragma unroll
-                for (int i = 0; i < 8; ++i) {
-                    const uint32_t byte = (uint32_t) (packed >> (8 * i)) & 0xFFu;
-                    const int nib = hi ? (int) (byte >> 4) : (int) (byte & 0xF);
-                    acc = fmaf(scale * cvtab[nib], __ldg(xseg + i), acc);
-                }
+            const int sc6 = (int)(((sl[g / 2] >> (4 * (g % 2))) & 0xF) |
+                                  (((sh >> (2 * g)) & 0x3) << 4));
+            scale = d * (float) (sc6 - 32);
+            __builtin_memcpy(&packed, qs + g * 16 + (hi ? within - 16 : within), 8);
+        };
+        uint64_t packed = 0;
+        float scale = 0.0f;
+        if (nb > 0) load_block(0, packed, scale);
+        for (int b = 0; b < nb; ++b) {
+            uint64_t packed_next = 0;
+            float scale_next = 0.0f;
+            if (b + 1 < nb) load_block(b + 1, packed_next, scale_next);
+            const float* xseg = xi + b * 256 + lane * 8;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const uint32_t byte = (uint32_t) (packed >> (8 * i)) & 0xFFu;
+                const int nib = hi ? (int) (byte >> 4) : (int) (byte & 0xF);
+                acc = fmaf(scale * cvtab[nib], __ldg(xseg + i), acc);
             }
+            packed = packed_next;
+            scale = scale_next;
         }
     } else {
         constexpr int kBlockBytes = (KIND == 13) ? 176 : 144;
